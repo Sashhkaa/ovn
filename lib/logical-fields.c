@@ -79,6 +79,8 @@ ovn_init_symtab(struct shash *symtab)
      * doesn't yet support string fields that occupy less than a full OXM. */
     expr_symtab_add_string(symtab, "inport", MFF_LOG_INPORT, NULL);
     expr_symtab_add_string(symtab, "outport", MFF_LOG_OUTPORT, NULL);
+    expr_symtab_add_field(symtab, "route_selector",
+                          MFF_LOG_ROUTE_SELECTOR, NULL, false);
 
     /* Also register the inport/outport backing registers as numeric fields
      * so that predicates can reference specific bits (e.g., the EVPN key
