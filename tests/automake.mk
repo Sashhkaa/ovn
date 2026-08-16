@@ -309,6 +309,8 @@ tests_ovstest_LDFLAGS = $(AM_LDFLAGS) \
 	-Wl,--wrap=poll_timer_wait_until_at
 
 tests_ovstest_SOURCES += \
+	controller/netlink-utils.h \
+	controller/netlink-utils.c \
 	controller/host-if-monitor.c \
 	controller/host-if-monitor.h \
 	controller/neighbor-exchange.c \
