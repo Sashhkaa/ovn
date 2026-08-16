@@ -83,6 +83,16 @@ host_if_monitor_set_link(const char *if_name, int32_t if_index)
 }
 
 void
+host_if_monitor_invalidate(const char *if_name)
+{
+    if (!sset_contains(&monitor.watched_interfaces, if_name)) {
+        return;
+    }
+
+    host_if_monitor_set_link(if_name, if_nametoindex(if_name));
+}
+
+void
 host_if_monitor_update_watches(const struct sset *if_names)
 {
     struct sset new_if_names = SSET_INITIALIZER(&new_if_names);
