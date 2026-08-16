@@ -461,7 +461,10 @@
       <dt><code>external_ids:ovn-evpn-vxlan-ports</code></dt>
       <dd>
         Comma separated list of UDP ports used as a destination port for
-        the EVPN tunnels created by this ovn-controller.
+        the EVPN tunnels created by this ovn-controller. OVN-managed EVPN
+        VXLAN interfaces use the OVS datapath VXLAN device corresponding to
+        the first valid port in this list as their link device. They require at
+        least one valid port to be configured.
       </dd>
 
       <dt><code>external_ids:ovn-evpn-local-ip</code></dt>
