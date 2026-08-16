@@ -44,6 +44,7 @@
 #include "lib/lflow-conj-ids.h"
 #include "lib/vswitch-idl.h"
 #include "lib/ovsdb-types.h"
+#include "lib/ovn-util.h"
 #include "local_data.h"
 #include "lport.h"
 #include "memory.h"
@@ -6769,6 +6770,9 @@ struct ed_type_neighbor {
     /* Contains 'struct local_datapath' pointers for datapaths with FDB
      * advertisement enabled. */
     struct hmapx fdb_datapaths;
+    /* Contains struct neighbor_ovn_maintain_entry, one per VNI
+     * whose EVPN interfaces are auto-created and maintained. */
+    struct vector maintain_evpn;
 };
 
 static void *
@@ -6782,6 +6786,8 @@ en_neighbor_init(struct engine_node *node OVS_UNUSED,
             VECTOR_EMPTY_INITIALIZER(struct neighbor_interface_monitor *),
         .advertised_pbs = SSET_INITIALIZER(&data->advertised_pbs),
         .fdb_datapaths = HMAPX_INITIALIZER(&data->fdb_datapaths),
+        .maintain_evpn =
+            VECTOR_EMPTY_INITIALIZER(struct neighbor_ovn_maintain_entry),
     };
     return data;
 }
@@ -6793,8 +6799,29 @@ en_neighbor_cleanup(void *data)
 
     neighbor_cleanup(&ne_data->monitored_interfaces);
     vector_destroy(&ne_data->monitored_interfaces);
+    vector_destroy(&ne_data->maintain_evpn);
     sset_destroy(&ne_data->advertised_pbs);
     hmapx_destroy(&ne_data->fdb_datapaths);
+}
+
+static uint16_t
+get_evpn_fake_vxlan_port(const struct smap *external_ids,
+                         const char *chassis_id, const char *key,
+                         uint16_t default_port)
+{
+    const char *value = get_chassis_external_id_value(external_ids, chassis_id,
+                                                       key, NULL);
+    if (!value) {
+        return default_port;
+    }
+
+    unsigned short port;
+    if (!ovn_str_to_ushort(value, 10, &port) || !port) {
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
+        VLOG_WARN_RL(&rl, "Invalid UDP port for %s: %s", key, value);
+        return 0;
+    }
+    return port;
 }
 
 static enum engine_node_state
@@ -6837,6 +6864,14 @@ en_neighbor_run(const struct engine_context *eng_ctx OVS_UNUSED,
         chassis_lookup_by_name(sbrec_chassis_by_name, chassis_id);
     ovs_assert(chassis);
 
+    struct evpn_local_ip_map evpn_ip_map = {
+        .vni_ip4 = HMAP_INITIALIZER(&evpn_ip_map.vni_ip4),
+        .vni_ip6 = HMAP_INITIALIZER(&evpn_ip_map.vni_ip6),
+    };
+    evpn_local_ip_map_init(&evpn_ip_map, &chassis->other_config);
+
+    const struct smap *external_ids =
+        &ovsrec_open_vswitch_table_first(ovs_table)->external_ids;
     struct neighbor_ctx_in n_ctx_in = {
         .local_datapaths = &rt_data->local_datapaths,
         .sbrec_pb_by_dp = sbrec_port_binding_by_datapath,
@@ -6845,18 +6880,24 @@ en_neighbor_run(const struct engine_context *eng_ctx OVS_UNUSED,
         .sbrec_pb_by_key = sbrec_port_binding_by_key,
         .sbrec_fdb_by_dp_key = sbrec_fdb_by_dp_key,
         .chassis = chassis,
+        .evpn_local_ip_map = &evpn_ip_map,
+        .evpn_fake_vxlan_port_mvd = get_evpn_fake_vxlan_port(
+            external_ids, chassis_id, "ovn-evpn-fake-vxlan-port-mvd", 4790),
     };
 
     struct neighbor_ctx_out n_ctx_out = {
         .monitored_interfaces = &ne_data->monitored_interfaces,
         .advertised_pbs = &ne_data->advertised_pbs,
         .fdb_datapaths = &ne_data->fdb_datapaths,
+        .maintain_evpn = &ne_data->maintain_evpn,
     };
 
     neighbor_cleanup(&ne_data->monitored_interfaces);
     sset_clear(&ne_data->advertised_pbs);
     hmapx_clear(&ne_data->fdb_datapaths);
+    vector_clear(&ne_data->maintain_evpn);
     neighbor_run(&n_ctx_in, &n_ctx_out);
+    evpn_local_ip_map_destroy(&evpn_ip_map);
 
     return EN_UPDATED;
 }
@@ -7274,6 +7315,7 @@ en_neighbor_exchange_run(const struct engine_context *eng_ctx OVS_UNUSED,
 
     struct neighbor_exchange_ctx_in n_ctx_in = {
         .monitored_interfaces = &neighbor_data->monitored_interfaces,
+        .maintain_evpn = &neighbor_data->maintain_evpn,
     };
     struct neighbor_exchange_ctx_out n_ctx_out = {
         .neighbor_table_watches = &nt_notify->watches,
@@ -9571,6 +9613,7 @@ loop_done:
             poll_block();
         }
         route_exchange_cleanup_vrfs();
+        neighbor_exchange_maintain_evpn_cleanup_all();
     }
 
     /* The engine cleanup should happen only after threads have been
@@ -9608,6 +9651,7 @@ loop_done:
     dns_resolve_destroy();
     route_exchange_destroy();
     ovn_netlink_notifiers_destroy();
+    neighbor_exchange_maintain_evpn_destroy();
 
     exit(retval);
 }
