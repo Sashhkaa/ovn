@@ -18,6 +18,7 @@
 #ifndef ROUTE_EXCHANGE_NETLINK_H
 #define ROUTE_EXCHANGE_NETLINK_H 1
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <linux/rtnetlink.h>
 #include <netinet/in.h>
@@ -28,11 +29,6 @@
 #ifndef RTPROT_OVN
 #define RTPROT_OVN 84
 #endif
-
-#define TABLE_ID_VALID(table_id) (table_id != RT_TABLE_UNSPEC &&              \
-                                  table_id != RT_TABLE_COMPAT &&              \
-                                  table_id != RT_TABLE_LOCAL &&               \
-                                  table_id != RT_TABLE_MAX)
 
 struct in6_addr;
 struct hmap;
@@ -47,6 +43,7 @@ struct re_nl_received_route_node {
     char ifname[IFNAMSIZ + 1];
 };
 
+bool re_nl_table_id_is_valid(uint32_t table_id);
 int re_nl_create_vrf(const char *ifname, uint32_t table_id);
 int re_nl_delete_vrf(const char *ifname);
 
