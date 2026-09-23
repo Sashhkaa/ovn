@@ -341,6 +341,15 @@
         interconnection gateway.
       </dd>
 
+      <dt><code>external_ids:ovn-chassis-preserve-other-config</code></dt>
+      <dd>
+        If <code>true</code>, preserve the existing <ref table="Chassis"
+        column="other_config" db="OVN_Southbound"/> in the Southbound database.
+        The default is <code>false</code>.  For usage, see the Rolling upgrades
+        section of the replicated gateway documentation at
+        https://docs.ovn.org/en/latest/topics/replicated-gateway.html#rolling-upgrades.
+      </dd>
+
       <dt><code>external_ids:ovn-match-northd-version</code></dt>
       <dd>
         The boolean flag indicates if <code>ovn-controller</code> needs to
