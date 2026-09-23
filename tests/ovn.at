@@ -40456,6 +40456,43 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([preserve chassis other_config])
+ovn_start
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1 24 geneve
+wait_row_count Chassis 1 name=hv1
+
+# Wait for the controller to enable preservation before adding the SB key.
+check ovs-vsctl set Open_vSwitch . \
+    external_ids:ovn-chassis-preserve-other-config=true \
+    external_ids:ovn-transport-zones=tz1
+wait_row_count Chassis 1 name=hv1 transport_zones=tz1
+
+# The transport zone update confirms that the controller processed the change.
+check ovn-sbctl set Chassis hv1 other_config:future-feature=true
+check ovs-vsctl set Open_vSwitch . \
+    external_ids:ovn-cms-options=enable-chassis-as-gw \
+    external_ids:ovn-transport-zones=tz2
+wait_row_count Chassis 1 name=hv1 transport_zones=tz2
+check_row_count Chassis 1 name=hv1 'other_config:ovn-cms-options=""' \
+    other_config:future-feature=true
+
+# Removing the option publishes local values and removes unknown keys.
+check ovs-vsctl remove Open_vSwitch . external_ids \
+    ovn-chassis-preserve-other-config
+wait_row_count Chassis 1 name=hv1 \
+    other_config:ovn-cms-options=enable-chassis-as-gw
+check_row_count Chassis 0 name=hv1 other_config:future-feature=true
+
+OVN_CLEANUP([hv1
+/|chassis|WARN|Removing unsupported key \"future-feature\" from chassis record\.$/d])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([chassis name override via file])
 ovn_start
 net_add n1

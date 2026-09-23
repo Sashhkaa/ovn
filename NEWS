@@ -1,5 +1,8 @@
 Post v26.09.0
 --------------
+   - ovn-controller: Added the "ovn-chassis-preserve-other-config" option
+     in Open_vSwitch external-ids to preserve Chassis other_config during
+     rolling upgrades of replicated gateways.
    - The NAT table in the northbound database now contains a "name" column.
      This is an optional column that can be set in order to assist with
      identifying NATs more easily. The `ovn-nbctl lr-nat-add` command can take
