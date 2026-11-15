@@ -5367,6 +5367,153 @@ fe80::/64 dev lo-wl-10 proto kernel metric 256 pref medium])
 
 AT_CLEANUP
 
+AT_SETUP([ovn multinode bgp L3 EVPN - automatic configuration and HA failover])
+AT_KEYWORDS([bgp evpn ha maintain-evpn])
+check_fake_multinode_setup
+cleanup_multinode_resources
+CHECK_VRF()
+
+vni=10
+router_mac=00:00:00:01:00:10
+
+# Each gateway peers with a fabric speaker.  Only the fabric interfaces
+# are created manually; OVN must create the host EVPN stack on BOTH HA
+# members, including the standby gateway.
+for n in 1 2; do
+    gw=ovn-gw-$n
+    ext_ip=42.$n.10.11
+    host_ip=42.$n.10.12
+    check m_as $gw ovs-vsctl set Open_vSwitch . \
+        external-ids:ovn-bridge-mappings=public:br-ex \
+        external-ids:ovn-evpn-local-ip=$host_ip \
+        external-ids:ovn-evpn-vxlan-ports=4789
+    m_setup_external_frr_router $gw $ext_ip/24
+    m_config_external_frr_router_l3 $gw 420000000$n $ext_ip \
+        $ext_ip/24 42:$n:10::11/64 00:00:00:00:0$n:10 $vni
+    m_setup_host_frr_router $gw $host_ip/24
+    m_config_host_frr_service $gw 4210000000 $host_ip
+
+done
+
+check multinode_nbctl \
+    -- ha-chassis-group-add evpn-ha \
+    -- ha-chassis-group-add-chassis evpn-ha ovn-gw-1 20 \
+    -- ha-chassis-group-add-chassis evpn-ha ovn-gw-2 10
+ha_uuid=$(m_fetch_column nb:HA_Chassis_Group _uuid name=evpn-ha)
+check multinode_nbctl \
+    -- lr-add lr \
+    -- set Logical_Router lr options:dynamic-routing=true \
+        options:dynamic-routing-vrf-id=$vni \
+    -- lrp-add lr lr-ext $router_mac 172.16.10.1/24 \
+    -- set Logical_Router_Port lr-ext ha_chassis_group=$ha_uuid \
+    -- lrp-set-options lr-ext dynamic-routing-redistribute=nat \
+    -- lrp-add lr lr-int 00:00:00:00:01:02 30.0.1.1/24 \
+    -- ls-add ls-int \
+    -- lsp-add-router-port ls-int ls-int-lr lr-int \
+    -- lr-nat-add lr snat 172.16.10.100 30.0.1.0/24 \
+    -- lr-nat-add lr dnat_and_snat 172.16.10.101 30.0.1.11 \
+    -- ls-add ls-evpn \
+    -- lsp-add-localnet-port ls-evpn ls-ln public \
+    -- lsp-add-router-port ls-evpn ls-lr lr-ext \
+    -- set Logical_Switch ls-evpn \
+        other_config:dynamic-routing-vni=$vni \
+        other_config:dynamic-routing-maintain-evpn=mvd \
+        other_config:dynamic-routing-maintain-evpn-lrp=lr-ext \
+        other_config:dynamic-routing-redistribute=fdb,ip
+check multinode_nbctl --wait=hv sync
+
+check_evpn_stack() {
+    local gw=$1 host_ip=$2
+    OVS_WAIT_UNTIL([m_as $gw ip -d link show ovnvrf$vni | grep -q "vrf table $vni"])
+    OVS_WAIT_UNTIL([m_as $gw ip link show ovnbr$vni | grep -q "master ovnvrf$vni"])
+    OVS_WAIT_UNTIL([m_as $gw ip link show ovnbr$vni | grep -q "$router_mac"])
+    OVS_WAIT_UNTIL([m_as $gw ip link show ovnvxlan$vni | grep -q "master ovnbr$vni"])
+    OVS_WAIT_UNTIL([m_as $gw ip link show ovnlo$vni | grep -q "master ovnbr$vni"])
+    OVS_WAIT_UNTIL([m_as $gw ip -d link show ovnvxlan$vni | \
+        grep -q "vxlan id $vni local $host_ip"])
+    OVS_WAIT_UNTIL([m_as $gw ip -d link show ovnvxlan$vni | grep -q 'dstport 60010'])
+}
+
+AS_BOX([Check automatically maintained EVPN configuration on both HA members])
+for n in 1 2; do
+    gw=ovn-gw-$n
+    check_evpn_stack $gw 42.$n.10.12
+
+    # FRR consumes the auto-created VRF.  Do not use the host L3 helper:
+    # it creates a manual interface stack and would mask this regression.
+    AT_CHECK([echo "configure
+vrf ovnvrf$vni
+ vni $vni
+exit-vrf
+router bgp 4210000000 vrf ovnvrf$vni
+ bgp router-id 42.$n.10.12
+ address-family ipv4 unicast
+  redistribute kernel
+ exit-address-family
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+ exit-address-family
+exit
+" | podman exec -i $gw vtysh], [0], [ignore])
+    OVS_WAIT_UNTIL([m_as $gw vtysh -c 'show bgp neighbors' | \
+        grep -q 'BGP state = Established'])
+done
+
+# Check received type-5 routes, not merely the local kernel/BGP RIB.
+# FRR prints the prefix on one line and nexthop/MED on the following one.
+# Matching the full NLRI and checking both fields also rules out a route
+# originated by the fabric speaker itself.
+check_type5_routes() {
+    local gw=$1 host_ip=$2 metric=$3
+    local flags=$(m_frr_ns_flags frr-ns)
+    for prefix in 172.16.10.100 172.16.10.101; do
+        OVS_WAIT_FOR_OUTPUT_UNQUOTED([m_as $gw ip netns exec frr-ns \
+            vtysh $flags -c 'show bgp l2vpn evpn route' | \
+            awk -v prefix="[[5]]:[[0]]:[[32]]:[[$prefix]]" \
+                'index($0, prefix) { getline; print $1, $2 }'], \
+            [0], [$host_ip $metric
+])
+    done
+}
+
+check_ha_routes() {
+    local primary=$1 secondary=$2
+    local chassis=$(m_fetch_column Chassis _uuid name=ovn-gw-$primary)
+    OVS_WAIT_UNTIL([test "$(m_fetch_column Port_Binding chassis \
+        logical_port=cr-lr-ext)" = "$chassis"])
+
+    # Lower kernel metric becomes lower BGP MED: the active gateway must
+    # advertise 100 and the standby 1000 for both centralized NAT routes.
+    for n in $primary $secondary; do
+        metric=1000
+        if test "$n" = "$primary"; then
+            metric=100
+        fi
+        OVS_WAIT_FOR_OUTPUT_UNQUOTED([m_as ovn-gw-$n ip route show \
+            vrf ovnvrf$vni type blackhole | \
+            sed 's/proto 84/proto ovn/' | grep '172.16.10.10' | sort], \
+            [0], [blackhole 172.16.10.100 proto ovn metric $metric
+blackhole 172.16.10.101 proto ovn metric $metric
+])
+        check_type5_routes ovn-gw-$n 42.$n.10.12 $metric
+    done
+}
+
+AS_BOX([Both gateways advertise type-5 routes; gateway 1 has lower MED])
+check_ha_routes 1 2
+
+AS_BOX([Move the active gateway to the secondary HA member])
+# Keep both BGP sessions alive to check that the old primary's MED also
+# increases, rather than accepting withdrawal as proof of failover.
+check multinode_nbctl --wait=hv \
+    ha-chassis-group-add-chassis evpn-ha ovn-gw-2 30
+check_ha_routes 2 1
+for n in 1 2; do
+    check_evpn_stack ovn-gw-$n 42.$n.10.12
+done
+
+AT_CLEANUP
+
 AT_SETUP([ovn multinode bgp L3 EVPN with intermediate router - VTEPs not L2 adjacent])
 check_fake_multinode_setup
 cleanup_multinode_resources
