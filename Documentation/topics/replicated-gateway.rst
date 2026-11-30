@@ -184,8 +184,7 @@ upgrade or before adding or removing host options that affect the shared
 When set to ``true``, ``ovn-controller`` neither updates the shared
 ``Chassis.other_config`` column in the Southbound database nor removes keys
 it does not recognize.  Differences from the local configuration are logged
-with rate limiting.  This keeps new capabilities from being published before
-all replicas support them.
+with rate limiting.
 
 The controller continues processing database updates, installing OpenFlow
 rules, and updating other Southbound columns and tables.  Hostname,
@@ -215,10 +214,13 @@ incompatible OVN or OVS versions compatible.
    A replica that does not preserve the configuration can still overwrite
    the shared record.
 
-2. Upgrade OVN and OVS on one replica at a time. Upgrade controller
-   while preserving chassis state. Wait for the replica to apply its
-   configuration and be ready to forward traffic before upgrading the next
-   replica.
+2. Upgrade OVN and OVS on one replica at a time.  Restart ``ovn-controller``
+   while preserving the shared ``Chassis`` record.  If you use
+   ``systemctl restart ovn-controller``, set
+   ``external_ids:ovn-cleanup-on-exit=false`` in the local OVS database before
+   restarting to prevent the controller from deleting the record on exit.
+   Wait for the replica to apply its configuration and be ready to forward
+   traffic before upgrading the next replica.
 
 3. Once all replicas have matching versions, configuration, and capabilities,
    disable the option on one replica to publish the new configuration::
