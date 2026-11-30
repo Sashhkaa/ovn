@@ -22149,7 +22149,11 @@ update_sb_ha_group_ref_chassis(
 
         n = 0;
         HMAPX_FOR_EACH (chassis_node, &ha_ref_info->ref_chassis) {
-            ref_chassis[n++] = chassis_node->data;
+            struct sbrec_chassis *chassis = chassis_node->data;
+            if (!smap_get_bool(&chassis->other_config,
+                               "ovn-chassis-replicated", false)) {
+                ref_chassis[n++] = chassis;
+            }
         }
 
         sbrec_ha_chassis_group_set_ref_chassis(ha_ref_info->ha_chassis_group,
