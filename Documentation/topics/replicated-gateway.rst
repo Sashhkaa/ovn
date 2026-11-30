@@ -93,6 +93,7 @@ A typical deployment looks as follows:
   interface, so that the kernel accepts the tunnel packets destined to it::
 
       $ ovs-vsctl set open . external-ids:system-id=vgw
+      $ ovs-vsctl set open . external-ids:ovn-chassis-replicated=true
       $ ovs-vsctl set open . external-ids:ovn-encap-ip=10.0.0.1
       $ ovs-vsctl set open . external-ids:ovn-encap-type=geneve
       $ ip address add 10.0.0.1/32 dev lo
@@ -124,6 +125,10 @@ following requirements.
 
 Identical OVS and OVN configuration and features
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each gateway node must set ``external_ids:ovn-chassis-replicated=true``
+in its local OVS database for ``ovn-controller`` to operate as a member of
+the replicated gateway group.
 
 During normal operation, all the nodes of the group must run the same OVS
 and OVN versions and expose the same set of features.  Before upgrading

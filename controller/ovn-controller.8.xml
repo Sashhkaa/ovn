@@ -331,6 +331,13 @@
         interconnection gateway.
       </dd>
 
+      <dt><code>external_ids:ovn-chassis-replicated</code></dt>
+      <dd>
+        Set to <code>true</code> to identify this controller as a member of a
+        replicated gateway group.  For configuration details, see
+        https://docs.ovn.org/en/latest/topics/replicated-gateway.html.
+      </dd>
+
       <dt><code>external_ids:ovn-chassis-preserve-other-config</code></dt>
       <dd>
         If <code>true</code>, preserve the existing <ref table="Chassis"

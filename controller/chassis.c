@@ -70,6 +70,7 @@ struct ovs_chassis_cfg {
     struct ds iface_types;
     /* Is this chassis an interconnection gateway. */
     bool is_interconn;
+    bool is_replicated;
     /* Preserve the published Chassis.other_config during upgrades. */
     bool preserve_other_config;
     /* Does OVS support sampling with ids taken from registers? */
@@ -390,6 +391,8 @@ chassis_parse_ovs_config(const struct ovsrec_open_vswitch_table *ovs_table,
                                   &ovs_cfg->iface_types);
 
     ovs_cfg->is_interconn = get_is_interconn(&cfg->external_ids, chassis_id);
+    ovs_cfg->is_replicated = get_chassis_external_id_value_bool(
+        &cfg->external_ids, chassis_id, "ovn-chassis-replicated", false);
     ovs_cfg->preserve_other_config =
         get_preserve_other_config(&cfg->external_ids, chassis_id);
     ovs_cfg->sample_with_regs =
@@ -422,6 +425,11 @@ chassis_build_other_config(const struct ovs_chassis_cfg *ovs_cfg,
     smap_replace(config, "ovn-chassis-mac-mappings", ovs_cfg->chassis_macs);
     smap_replace(config, "ovn-evpn-vxlan-ports", ovs_cfg->evpn_vxlan_port);
     smap_replace(config, "ovn-evpn-local-ip", ovs_cfg->evpn_local_ip);
+    if (ovs_cfg->is_replicated) {
+        smap_replace(config, "ovn-chassis-replicated", "true");
+    } else {
+        smap_remove(config, "ovn-chassis-replicated");
+    }
     smap_replace(config, "is-interconn",
                  ovs_cfg->is_interconn ? "true" : "false");
     smap_replace(config, OVN_FEATURE_PORT_UP_NOTIF, "true");
@@ -533,6 +541,12 @@ chassis_other_config_changed(const struct ovs_chassis_cfg *ovs_cfg,
         smap_get_def(&chassis_rec->other_config, "iface-types", "");
 
     if (strcmp(ds_cstr_ro(&ovs_cfg->iface_types), chassis_iface_types)) {
+        return true;
+    }
+
+    if (smap_get_bool(&chassis_rec->other_config, "ovn-chassis-replicated",
+                      false)
+        != ovs_cfg->is_replicated) {
         return true;
     }
 
@@ -795,6 +809,7 @@ update_supported_sset(struct sset *supported)
     sset_add(supported, "iface-types");
     sset_add(supported, "ovn-chassis-mac-mappings");
     sset_add(supported, "is-interconn");
+    sset_add(supported, "ovn-chassis-replicated");
     sset_add(supported, "ovn-evpn-vxlan-ports");
     sset_add(supported, "ovn-evpn-local-ip");
 
