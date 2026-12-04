@@ -746,9 +746,9 @@
 
   <p>
     A logical router can have multiple distributed gateway ports, each
-    connecting different external networks. Load balancing is not yet
-    supported for logical routers with more than one distributed gateway
-    port configured.
+    connecting different external networks.  For load balancing, set
+    <code>options:use_for_lb=true</code> on one distributed gateway port
+    and route both directions of external load-balanced traffic through it.
   </p>
 
   <h4>Physical VLAN MTU Issues</h4>

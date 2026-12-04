@@ -1668,6 +1668,51 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Load balancer gateway selection with multiple DGPs])
+ovn_start
+
+check ovn-nbctl lr-add r
+for i in 1 2; do
+    check ovn-nbctl lrp-add r gw$i 00:00:00:00:00:0$i 192.0.$i.1/24
+    check ovn-nbctl lrp-set-gateway-chassis gw$i hv$i
+done
+check ovn-nbctl lb-add lb 192.0.2.100:80 10.0.0.2:8080
+check ovn-nbctl lr-lb-add r lb
+
+AT_CAPTURE_FILE([flows])
+check_lb_gateway() {
+    gw=$1
+    ovn-sbctl dump-flows r |
+        grep -E 'lr_in_dnat .*192\.0\.2\.100|lr_(in_gw_redirect|out_undnat) .*10\.0\.0\.2' > flows
+    AT_CHECK([test "$(wc -l < flows)" -eq 3])
+    AT_CHECK([grep lr_in_dnat flows |
+        grep -F "is_chassis_resident(\"cr-$gw\")" | grep -q '10.0.0.2:8080'])
+    AT_CHECK([grep lr_in_gw_redirect flows |
+        grep -qF "outport == \"$gw\"), action=(outport = \"cr-$gw\"; next;)"])
+    AT_CHECK([grep lr_out_undnat flows |
+        grep -qF "(inport == \"$gw\" || outport == \"$gw\") && is_chassis_resident(\"cr-$gw\")"])
+}
+
+# Exercise both choices independently of the order in which northd finds
+# the gateway ports.
+for i in 1 2; do
+    other=$((3 - i))
+    check ovn-nbctl --wait=sb set Logical_Router_Port gw$i options:use_for_lb=true \
+        -- set Logical_Router_Port gw$other options:use_for_lb=false
+    check_lb_gateway gw$i
+done
+
+# With conflicting options either gateway can be first.  All three
+# logical flows must use the same gateway.
+check ovn-nbctl --wait=sb set Logical_Router_Port gw1 options:use_for_lb=true
+fallback=$(ovn-sbctl dump-flows r | grep lr_in_dnat | grep 192.0.2.100 |
+    sed -n 's/.*is_chassis_resident("cr-\(gw.\)").*/\1/p')
+check_lb_gateway "$fallback"
+
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([Load balancer VIP in NAT entries])
 AT_SKIP_IF([test $HAVE_PYTHON = no])
 ovn_start

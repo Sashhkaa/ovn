@@ -348,6 +348,7 @@ struct ovn_datapath {
     struct ovn_port **l3dgw_ports;
     size_t n_l3dgw_ports;
     size_t n_allocated_l3dgw_ports;
+    const struct ovn_port *lb_dgp; /* Explicit LB gateway, if any. */
 
     /* router datapath has a logical port with redirect-type set to bridged. */
     bool redirect_bridged;

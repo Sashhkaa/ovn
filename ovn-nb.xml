@@ -3170,10 +3170,10 @@ or
       </p>
 
       <p>
-        There can be more than one distributed gateway ports configured
-        on each logical router, each connecting to different L2 segments.
-        Load-balancing is not yet supported on logical routers with more
-        than one distributed gateway ports.
+        A logical router can have multiple distributed gateway ports, each
+        connecting to a different L2 segment.
+        To use load balancing, select one of these ports with
+        <ref column="options" key="use_for_lb"/>.
       </p>
 
       <p>
@@ -3212,6 +3212,21 @@ or
       <column name="ha_chassis_group">
         Designates an <ref table="HA_Chassis_Group"/> to provide
         gateway high availability.
+      </column>
+
+      <column name="options" key="use_for_lb" type='{"type": "boolean"}'>
+        On a router with multiple distributed gateway ports, set this to
+        true on one such port to handle all router load balancers.  Route
+        both directions of external load-balanced traffic through this
+        port.  This option does not affect ARP, Neighbor Discovery, or
+        gratuitous ARP announcements for VIPs.
+        <p>
+          Defaults to false.  If no gateway port is selected, OVN retains
+          its previous behavior and uses the first gateway port it processes
+          for load balancing.  This order is unspecified.  If multiple
+          gateway ports are selected, <code>ovn-northd</code> logs an error
+          and behaves as if none were selected.
+        </p>
       </column>
 
       <column name="gateway_chassis">

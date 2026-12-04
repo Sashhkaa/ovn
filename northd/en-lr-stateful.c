@@ -516,16 +516,13 @@ lr_stateful_record_create(struct lr_stateful_table *table,
 
     table->array[od->index] = lr_stateful_rec;
 
-    /* Load balancers are not supported (yet) if a logical router has multiple
-     * distributed gateway port.  Log a warning. */
-    if (lr_stateful_rec->has_lb_vip && lr_has_multiple_gw_ports(od)) {
+    if (lr_stateful_rec->has_lb_vip && lr_has_multiple_gw_ports(od)
+        && !od->lb_dgp) {
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 1);
-        VLOG_WARN_RL(&rl, "Load-balancers are configured on logical "
-                     "router %s, which has %"PRIuSIZE" distributed "
-                     "gateway ports. Load-balancer is not supported "
-                     "yet when there is more than one distributed "
-                     "gateway port on the router.",
-                     od->nbr->name, od->n_l3dgw_ports);
+        VLOG_WARN_RL(&rl, "Logical router %s has multiple distributed "
+                     "gateway ports. Set use_for_lb=true on exactly one "
+                     "of them for load balancing. Using the first port.",
+                     od->nbr->name);
     }
 
     return lr_stateful_rec;

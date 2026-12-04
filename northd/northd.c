@@ -2247,6 +2247,30 @@ join_mirror_ports(struct ovn_port *op,
     }
 }
 
+static const struct ovn_port *
+find_lb_dgp(const struct ovn_datapath *od)
+{
+    const struct ovn_port *selected = NULL;
+
+    for (size_t i = 0; i < od->n_l3dgw_ports; i++) {
+        const struct ovn_port *dgp = od->l3dgw_ports[i];
+
+        if (!smap_get_bool(&dgp->nbrp->options, "use_for_lb", false)) {
+            continue;
+        }
+        if (selected) {
+            static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 5);
+            VLOG_ERR_RL(&rl, "Multiple distributed gateway ports on router "
+                        "%s have use_for_lb=true (%s and %s). Ignoring "
+                        "use_for_lb on this router.", od->nbr->name,
+                        selected->key, dgp->key);
+            return NULL;
+        }
+        selected = dgp;
+    }
+    return selected;
+}
+
 static void
 join_logical_ports(const struct sbrec_port_binding_table *sbrec_pb_table,
                    struct hmap *ls_datapaths, struct hmap *lr_datapaths,
@@ -2561,6 +2585,11 @@ join_logical_ports(const struct sbrec_port_binding_table *sbrec_pb_table,
         }
     }
 
+    HMAP_FOR_EACH (od, key_node, lr_datapaths) {
+        if (lr_has_multiple_gw_ports(od)) {
+            od->lb_dgp = find_lb_dgp(od);
+        }
+    }
 
     /* Create chassisredirect port for the distributed gateway port's (DGP)
      * peer if
@@ -11866,7 +11895,7 @@ build_distr_lrouter_nat_flows_for_lb(struct lrouter_nat_lb_flows_ctx *ctx,
                                      struct ovn_datapath *od,
                                      struct lflow_ref *lflow_ref)
 {
-    struct ovn_port *dgp = od->l3dgw_ports[0];
+    const struct ovn_port *dgp = od->lb_dgp ? od->lb_dgp : od->l3dgw_ports[0];
 
     const char *undnat_action;
 
@@ -11898,7 +11927,7 @@ build_distr_lrouter_nat_flows_for_lb(struct lrouter_nat_lb_flows_ctx *ctx,
 
     if (ctx->lb_vip->n_backends || !ctx->lb_vip->empty_backend_rej) {
         ds_put_format(ctx->new_match, " && is_chassis_resident(%s)",
-                      od->l3dgw_ports[0]->cr_port->json_key);
+                      dgp->cr_port->json_key);
     }
 
     ovn_lflow_add_with_hint__(ctx->lflows, od, S_ROUTER_IN_DNAT, ctx->prio,
