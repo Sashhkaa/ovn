@@ -61,6 +61,8 @@ digraph "Incremental-Processing-Engine" {
 	datapath_sync -> datapath_synced_logical_switch [[label="en_datapath_synced_logical_switch_datapath_sync_handler"]];
 	datapath_synced_logical_router [[style=filled, shape=box, fillcolor=white, label="datapath_synced_logical_router"]];
 	datapath_sync -> datapath_synced_logical_router [[label="en_datapath_synced_logical_router_datapath_sync_handler"]];
+	NB_dynamic_routing_vrf [[style=filled, shape=box, fillcolor=white, label="NB_dynamic_routing_vrf"]];
+	SB_dynamic_routing_vrf [[style=filled, shape=box, fillcolor=white, label="SB_dynamic_routing_vrf"]];
 	NB_load_balancer [[style=filled, shape=box, fillcolor=white, label="NB_load_balancer"]];
 	NB_load_balancer_group [[style=filled, shape=box, fillcolor=white, label="NB_load_balancer_group"]];
 	lb_data [[style=filled, shape=box, fillcolor=white, label="lb_data"]];
@@ -94,6 +96,9 @@ digraph "Incremental-Processing-Engine" {
 	SB_port_binding -> northd [[label="northd_sb_port_binding_handler"]];
 	datapath_synced_logical_switch -> northd [[label="northd_nb_logical_switch_handler"]];
 	datapath_synced_logical_router -> northd [[label="northd_nb_logical_router_handler"]];
+	SB_datapath_binding -> northd [[label="northd_sb_datapath_binding_handler"]];
+	NB_dynamic_routing_vrf -> northd [[label="northd_nb_vrf_handler"]];
+	SB_dynamic_routing_vrf -> northd [[label="northd_sb_vrf_handler"]];
 	lb_data -> northd [[label="northd_lb_data_handler"]];
 	NB_port_group -> northd [[label="northd_nb_port_group_handler"]];
 	SB_ip_multicast -> northd [[label="engine_noop_handler"]];

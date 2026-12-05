@@ -66,6 +66,7 @@ static unixctl_cb_func chassis_features_list;
     NB_NODE(load_balancer_group) \
     NB_NODE(acl) \
     NB_NODE(logical_router) \
+    NB_NODE(dynamic_routing_vrf) \
     NB_NODE(mirror) \
     NB_NODE(mirror_rule) \
     NB_NODE(meter) \
@@ -105,6 +106,7 @@ static unixctl_cb_func chassis_features_list;
     SB_NODE(mirror) \
     SB_NODE(meter) \
     SB_NODE(datapath_binding) \
+    SB_NODE(dynamic_routing_vrf) \
     SB_NODE(port_binding) \
     SB_NODE(mac_binding) \
     SB_NODE(dns) \
@@ -166,6 +168,7 @@ static ENGINE_NODE(mac_binding_aging_waker);
 static ENGINE_NODE(northd_output);
 static ENGINE_NODE(sync_meters, SB_WRITE);
 static ENGINE_NODE(sync_to_sb, SB_WRITE);
+static ENGINE_NODE(sync_to_sb_vrf, SB_WRITE);
 static ENGINE_NODE(sync_to_sb_addr_set, SB_WRITE);
 static ENGINE_NODE(port_group, CLEAR_TRACKED_DATA, SB_WRITE);
 static ENGINE_NODE(fdb_aging, SB_WRITE);
@@ -295,6 +298,12 @@ void inc_proc_northd_init(struct ovsdb_idl_loop *nb,
                      northd_nb_logical_switch_handler);
     engine_add_input(&en_northd, &en_datapath_synced_logical_router,
                      northd_nb_logical_router_handler);
+    engine_add_input(&en_northd, &en_sb_datapath_binding,
+                     northd_sb_datapath_binding_handler);
+    engine_add_input(&en_northd, &en_nb_dynamic_routing_vrf,
+                     northd_nb_vrf_handler);
+    engine_add_input(&en_northd, &en_sb_dynamic_routing_vrf,
+                     northd_sb_vrf_handler);
     engine_add_input(&en_northd, &en_lb_data, northd_lb_data_handler);
     engine_add_input(&en_northd, &en_nb_port_group,
                      northd_nb_port_group_handler);
@@ -435,6 +444,11 @@ void inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     engine_add_input(&en_lflow, &en_sb_acl_id, NULL);
     engine_add_input(&en_lflow, &en_ic_learned_svc_monitors,
                      lflow_ic_learned_svc_mons_handler);
+
+    engine_add_input(&en_sync_to_sb_vrf, &en_northd,
+                     sync_to_sb_vrf_northd_handler);
+    engine_add_input(&en_sync_to_sb_vrf, &en_sb_dynamic_routing_vrf,
+                     engine_noop_handler);
 
     engine_add_input(&en_sync_to_sb_addr_set, &en_northd, NULL);
     engine_add_input(&en_sync_to_sb_addr_set, &en_lr_stateful, NULL);
