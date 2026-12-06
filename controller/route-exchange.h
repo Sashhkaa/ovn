@@ -28,6 +28,7 @@ struct route_exchange_ctx_in {
 
     /* Contains struct advertise_datapath_entry */
     const struct hmap *announce_routes;
+    const struct hmap *tracked_datapaths;
 };
 
 struct route_exchange_ctx_out {

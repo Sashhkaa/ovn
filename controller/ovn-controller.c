@@ -5311,6 +5311,8 @@ pflow_lflow_output_sb_chassis_handler(struct engine_node *node,
 }
 
 struct ed_type_route {
+    bool has_explicit_vrfs;
+
     /* Contains struct tracked_datapath entries for local datapaths subject to
      * route exchange. */
     struct hmap tracked_route_datapaths;
@@ -5403,6 +5405,7 @@ en_route_run(struct engine_node *node, void *data)
     sset_clear(r_ctx_out.filtered_ports);
 
     route_run(&r_ctx_in, &r_ctx_out);
+    re_data->has_explicit_vrfs = r_ctx_out.has_explicit_vrfs;
 
     return EN_UPDATED;
 }
@@ -5693,7 +5696,7 @@ route_sb_datapath_binding_handler(struct engine_node *node,
             /* We are reflecting only datapaths that are becoming or are
              * removed from being local, that is taken care of by runtime_data
              * handler. */
-            return EN_HANDLED_UNCHANGED;
+            continue;
         }
 
         struct local_datapath *ld =
@@ -5703,12 +5706,21 @@ route_sb_datapath_binding_handler(struct engine_node *node,
         }
 
         if (sbrec_datapath_binding_is_updated(
-                dp, SBREC_DATAPATH_BINDING_COL_EXTERNAL_IDS)) {
+                dp, SBREC_DATAPATH_BINDING_COL_EXTERNAL_IDS) ||
+            sbrec_datapath_binding_is_updated(
+                dp, SBREC_DATAPATH_BINDING_COL_DYNAMIC_ROUTING_VRFS)) {
             return EN_UNHANDLED;
         }
     }
 
     return EN_HANDLED_UNCHANGED;
+}
+
+static enum engine_input_handler_result
+route_vrf_handler(struct engine_node *node OVS_UNUSED, void *data)
+{
+    const struct ed_type_route *re = data;
+    return re->has_explicit_vrfs ? EN_UNHANDLED : EN_HANDLED_UNCHANGED;
 }
 
 static enum engine_input_handler_result
@@ -5818,6 +5830,7 @@ en_route_exchange_run(struct engine_node *node, void *data)
         .sbrec_port_binding_by_name = sbrec_port_binding_by_name,
         .chassis = chassis,
         .announce_routes = &route_data->announce_routes,
+        .tracked_datapaths = &route_data->tracked_route_datapaths,
     };
     struct route_exchange_ctx_out r_ctx_out = {
         .sb_changes_pending = false,
@@ -7250,6 +7263,7 @@ evpn_mac_binding_sync_sb_port_binding_handler(struct engine_node *node,
     SB_NODE(static_mac_binding) \
     SB_NODE(chassis_template_var) \
     SB_NODE(acl_id) \
+    SB_NODE(dynamic_routing_vrf) \
     SB_NODE(advertised_route) \
     SB_NODE(learned_route) \
     SB_NODE(advertised_mac_binding) \
@@ -7384,6 +7398,8 @@ inc_proc_ovn_controller_init(
                      route_sb_port_binding_data_handler);
     engine_add_input(&en_route, &en_runtime_data,
                      route_runtime_data_handler);
+    engine_add_input(&en_route, &en_sb_dynamic_routing_vrf,
+                     route_vrf_handler);
     engine_add_input(&en_route, &en_sb_advertised_route,
                      route_sb_advertised_route_data_handler);
     engine_add_input(&en_route, &en_sb_datapath_binding,

@@ -16289,6 +16289,89 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([dynamic-routing - multiple VRFs on one gateway port])
+AT_KEYWORDS([dynamic-routing multi-vrf])
+CHECK_VRF()
+ovn_start
+OVS_TRAFFIC_VSWITCHD_START()
+ADD_BR([br-int])
+check ovs-vsctl set Open_vSwitch . external-ids:system-id=hv1 \
+    external-ids:ovn-remote=unix:$ovs_base/ovn-sb/ovn-sb.sock \
+    external-ids:ovn-encap-type=geneve external-ids:ovn-encap-ip=169.0.0.1
+start_daemon ovn-controller
+
+for dev in ovnvrf1800 ovnvrf1801 ovn-blue ovn-late; do
+    AT_CHECK([test ! -e "/sys/class/net/$dev"])
+    on_exit "ip link del dev $dev 2>/dev/null || :"
+done
+
+check ovn-nbctl lr-add r -- ls-add ext \
+    -- set Logical_Router r options:dynamic-routing=true \
+        options:dynamic-routing-vrf-id=1800 \
+    -- lrp-add r gw 00:00:00:00:00:01 192.0.2.1/24 \
+    -- lrp-set-gateway-chassis gw hv1 \
+    -- lrp-set-options gw dynamic-routing-maintain-vrf=true \
+    -- lsp-add-router-port ext ext-r gw
+OVS_WAIT_UNTIL([ip link show ovnvrf1800])
+check_row_count Advertised_Route 0
+check ip route add 203.0.113.0/24 via 192.0.2.2 dev lo onlink \
+    vrf ovnvrf1800 proto zebra
+check_row_count Learned_Route 1
+
+# Explicit VRFs replace the implicit one.  The LRP's maintain flag
+# does not apply to them, even when they share the same gateway.
+gw=$(ovn-nbctl get Logical_Router_Port gw _uuid)
+check ovn-nbctl --wait=hv lr-vrf-add r 1801 gateway-port=gw \
+    options:dynamic-routing-maintain-vrf=true \
+    -- lr-vrf-add r 1802 name=ovn-blue gateway-port=gw
+OVS_WAIT_UNTIL([ip -d link show ovnvrf1801 | grep -q 'vrf table 1801'])
+OVS_WAIT_WHILE([ip link show ovnvrf1800])
+wait_row_count Learned_Route 0
+AT_CHECK([test ! -e /sys/class/net/ovn-blue])
+
+blue=$(ovn-nbctl --bare --columns=_uuid find Dynamic_Routing_VRF name=ovn-blue)
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" \
+    options:dynamic-routing-maintain-vrf=true
+OVS_WAIT_UNTIL([ip -d link show ovn-blue | grep -q 'vrf table 1802'])
+
+# Losing the last eligible gateway deactivates only this VRF.
+check ovn-nbctl clear Dynamic_Routing_VRF "$blue" gateway_ports
+OVS_WAIT_WHILE([ip link show ovn-blue])
+AT_CHECK([ip link show ovnvrf1801], [0], [ignore])
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" gateway_ports=$gw
+OVS_WAIT_UNTIL([ip link show ovn-blue])
+
+# table_id is mandatory: a name alone cannot be configured.
+check ip link add ovn-late type vrf table 1804
+check ip link set ovn-late up
+AT_CHECK([ovn-nbctl --wait=hv set Dynamic_Routing_VRF "$blue" name=ovn-late \
+    -- clear Dynamic_Routing_VRF "$blue" table_id], [1], [], [ignore])
+OVS_WAIT_UNTIL([ip link show ovn-blue])
+check_row_count Dynamic_Routing_VRF 0 name=ovn-late
+AT_CHECK([ip link show ovn-late], [0], [ignore])
+
+check ovn-nbctl lr-vrf-del r 1802
+
+# Disabling dynamic routing withdraws all managed devices.  Removing
+# the last explicit VRF restores the original router configuration.
+check ovn-nbctl set Logical_Router r options:dynamic-routing=false
+OVS_WAIT_WHILE([ip link show ovnvrf1801])
+check ovn-nbctl set Logical_Router r options:dynamic-routing=true
+OVS_WAIT_UNTIL([ip link show ovnvrf1801])
+check ovn-nbctl lr-vrf-del r 1801
+OVS_WAIT_UNTIL([ip link show ovnvrf1800])
+OVS_WAIT_WHILE([ip link show ovnvrf1801])
+
+OVN_CLEANUP_CONTROLLER([hv1])
+OVN_CLEANUP_NORTHD
+as
+OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+/Failed to acquire.*/d
+/connection dropped.*/d"])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([dynamic-routing - LB VIPs on gateway router IPv4])
 AT_KEYWORDS([dynamic-routing])
 

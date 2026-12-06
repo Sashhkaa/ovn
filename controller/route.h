@@ -47,6 +47,7 @@ struct route_ctx_in {
 };
 
 struct route_ctx_out {
+    bool has_explicit_vrfs;
     struct hmap *tracked_re_datapaths;
 
     /* Contains the tracked_ports that in the last run were bound locally. */
@@ -75,14 +76,23 @@ struct advertise_datapath_entry {
     struct hmap_node node;
 
     const struct sbrec_datapath_binding *db;
+    struct hmap vrfs; /* advertise_vrf_entry, keyed by SB VRF pointer. */
+};
+
+struct advertise_vrf_entry {
+    struct hmap_node node;
+    const struct advertise_datapath_entry *datapath;
+    const struct sbrec_dynamic_routing_vrf *vrf;
+    uint32_t table_id;
     bool maintain_vrf;
+    bool active;
     char vrf_name[IFNAMSIZ + 1];
     struct in6_addr ipv4_nexthop;
     struct in6_addr ipv6_nexthop;
 
     struct hmap routes;
 
-    /* The name of the port bindings locally bound for this datapath and
+    /* The name of the port bindings locally bound for this VRF and
      * running route exchange logic.
      * The key is the port name and the value is the ifname if set. This may
      * be empty if the all ports specified dynamic-routing-port-name, but no
@@ -111,7 +121,6 @@ struct advertise_route_entry
 advertise_route_from_route_data(const struct route_data *);
 void route_run(struct route_ctx_in *, struct route_ctx_out *);
 void route_cleanup(struct hmap *announce_routes);
-uint32_t route_get_table_id(const struct sbrec_datapath_binding *);
 struct advertise_route_entry *
 advertise_route_find(unsigned int priority, const struct in6_addr *prefix,
                      unsigned int plen, const struct in6_addr *nexthop,
