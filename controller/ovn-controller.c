@@ -5789,10 +5789,10 @@ static enum engine_node_state
 en_route_exchange_run(struct engine_node *node, void *data)
 {
     struct ed_type_route_exchange *re = data;
-    struct ovsdb_idl_index *sbrec_learned_route_by_datapath =
+    struct ovsdb_idl_index *lr_by_dp_vrf =
         engine_ovsdb_node_get_index(
             engine_get_input("SB_learned_route", node),
-            "datapath");
+            "datapath_vrf");
 
     struct ovsdb_idl_index *sbrec_port_binding_by_name =
         engine_ovsdb_node_get_index(
@@ -5826,7 +5826,7 @@ en_route_exchange_run(struct engine_node *node, void *data)
 
     struct route_exchange_ctx_in r_ctx_in = {
         .ovnsb_idl_txn = engine_get_context()->ovnsb_idl_txn,
-        .sbrec_learned_route_by_datapath = sbrec_learned_route_by_datapath,
+        .lr_by_dp_vrf = lr_by_dp_vrf,
         .sbrec_port_binding_by_name = sbrec_port_binding_by_name,
         .chassis = chassis,
         .announce_routes = &route_data->announce_routes,
@@ -7760,11 +7760,12 @@ inc_proc_ovn_controller_init(
     engine_ovsdb_node_add_index(&en_sb_chassis_template_var, "chassis",
                                 sbrec_chassis_template_var_index_by_chassis);
 
-    struct ovsdb_idl_index *sbrec_learned_route_index_by_datapath
-        = ovsdb_idl_index_create1(sb_idl_loop->idl,
-                                  &sbrec_learned_route_col_datapath);
-    engine_ovsdb_node_add_index(&en_sb_learned_route, "datapath",
-                                sbrec_learned_route_index_by_datapath);
+    struct ovsdb_idl_index *lr_by_dp_vrf
+        = ovsdb_idl_index_create2(sb_idl_loop->idl,
+                                  &sbrec_learned_route_col_datapath,
+                                  &sbrec_learned_route_col_vrf);
+    engine_ovsdb_node_add_index(&en_sb_learned_route, "datapath_vrf",
+                                lr_by_dp_vrf);
     struct ovsdb_idl_index *sbrec_advertised_mac_binding_index_by_dp
         = ovsdb_idl_index_create1(sb_idl_loop->idl,
                                   &sbrec_advertised_mac_binding_col_datapath);

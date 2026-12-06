@@ -977,6 +977,9 @@ void route_policies_destroy(struct route_policies_data *);
 void build_parsed_routes(const struct ovn_datapath *, const struct hmap *,
                          const struct hmap *, struct hmap *, struct simap *,
                          struct hmap *);
+/* Explicit name for the default OVN route table in VRF selectors. */
+#define VRF_DEFAULT_ROUTE_TABLE "main"
+
 uint32_t get_route_table_id(struct simap *, const char *);
 void routes_init(struct routes_data *);
 void routes_destroy(struct routes_data *);

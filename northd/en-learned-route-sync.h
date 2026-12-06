@@ -46,6 +46,10 @@ learned_route_sync_northd_change_handler(struct engine_node *, void *data);
 enum engine_input_handler_result
 learned_route_sync_sb_learned_route_change_handler(struct engine_node *,
                                                    void *data);
+enum engine_input_handler_result
+learned_route_sync_routes_handler(struct engine_node *, void *);
+enum engine_input_handler_result
+learned_route_sync_datapath_handler(struct engine_node *, void *);
 void *en_learned_route_sync_init(struct engine_node *, struct engine_arg *);
 void en_learned_route_sync_cleanup(void *data);
 void en_learned_route_sync_clear_tracked_data(void *data);

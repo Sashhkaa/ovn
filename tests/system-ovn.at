@@ -16313,10 +16313,10 @@ check ovn-nbctl lr-add r -- ls-add ext \
     -- lrp-set-options gw dynamic-routing-maintain-vrf=true \
     -- lsp-add-router-port ext ext-r gw
 OVS_WAIT_UNTIL([ip link show ovnvrf1800])
-check_row_count Advertised_Route 0
+wait_row_count Advertised_Route 0
 check ip route add 203.0.113.0/24 via 192.0.2.2 dev lo onlink \
     vrf ovnvrf1800 proto zebra
-check_row_count Learned_Route 1
+wait_row_count Learned_Route 1
 
 # Explicit VRFs replace the implicit one.  The LRP's maintain flag
 # does not apply to them, even when they share the same gateway.
@@ -16333,6 +16333,26 @@ blue=$(ovn-nbctl --bare --columns=_uuid find Dynamic_Routing_VRF name=ovn-blue)
 check ovn-nbctl set Dynamic_Routing_VRF "$blue" \
     options:dynamic-routing-maintain-vrf=true
 OVS_WAIT_UNTIL([ip -d link show ovn-blue | grep -q 'vrf table 1802'])
+
+# The same prefix and next hop on the same LRP are independent per VRF.
+a=$(fetch_column Dynamic_Routing_VRF _uuid table_id=1801)
+b=$(fetch_column Dynamic_Routing_VRF _uuid table_id=1802)
+for dev in ovnvrf1801 ovn-blue; do
+    check ip route add 203.0.113.0/24 via 192.0.2.2 dev lo onlink \
+        vrf "$dev" proto zebra
+done
+wait_row_count Learned_Route 1 vrf=$a
+wait_row_count Learned_Route 1 vrf=$b
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" \
+    options:dynamic-routing-no-learning=true
+wait_row_count Learned_Route 0 vrf=$b
+wait_row_count Learned_Route 1 vrf=$a
+check ovn-nbctl remove Dynamic_Routing_VRF "$blue" options \
+    dynamic-routing-no-learning
+wait_row_count Learned_Route 1 vrf=$b
+check ip route del 203.0.113.0/24 vrf ovnvrf1801
+wait_row_count Learned_Route 0 vrf=$a
+wait_row_count Learned_Route 1 vrf=$b
 
 # Losing the last eligible gateway deactivates only this VRF.
 check ovn-nbctl clear Dynamic_Routing_VRF "$blue" gateway_ports
