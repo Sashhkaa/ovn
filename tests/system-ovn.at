@@ -16334,6 +16334,52 @@ check ovn-nbctl set Dynamic_Routing_VRF "$blue" \
     options:dynamic-routing-maintain-vrf=true
 OVS_WAIT_UNTIL([ip -d link show ovn-blue | grep -q 'vrf table 1802'])
 
+# Select static contributors by both table and port.
+red=$(ovn-nbctl --bare --columns=_uuid find Dynamic_Routing_VRF table_id=1801)
+check ovn-nbctl set Logical_Router r \
+    options:dynamic-routing-redistribute=static \
+    -- set Dynamic_Routing_VRF "$red" export_ports=$gw export_tables=red \
+    -- set Dynamic_Routing_VRF "$blue" export_ports=$gw export_tables=blue \
+    -- --route-table=red lr-route-add r 198.51.100.0/24 192.0.2.2 \
+    -- --route-table=blue lr-route-add r 198.51.100.0/24 192.0.2.2 \
+    -- lr-route-add r 203.0.113.0/24 192.0.2.2
+OVN_ROUTE_EQUAL([ovnvrf1801], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+
+# Both VRFs remain export targets in SB.  Only the local one receives
+# the route until the other gateway becomes eligible again.
+check ovn-nbctl clear Dynamic_Routing_VRF "$blue" gateway_ports
+OVS_WAIT_WHILE([ip link show ovn-blue])
+OVN_ROUTE_EQUAL([ovnvrf1801], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" gateway_ports=$gw
+OVS_WAIT_UNTIL([ip link show ovn-blue])
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+
+# The shared SB advertisement survives removal of its blue contributor.
+check ovn-nbctl --route-table=blue lr-route-del r 198.51.100.0/24
+OVN_ROUTE_EQUAL([ovn-blue], [])
+OVN_ROUTE_EQUAL([ovnvrf1801], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" export_tables=main
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 203.0.113.0/24 proto ovn metric 1000])
+check ovn-nbctl clear Dynamic_Routing_VRF "$blue" export_ports
+OVN_ROUTE_EQUAL([ovn-blue], [])
+check ovn-nbctl remove Logical_Router r options dynamic-routing-redistribute \
+    -- lr-route-del r
+OVN_ROUTE_EQUAL([ovnvrf1801], [])
+
+# Connected subnets require an export port but no export table.
+check ovn-nbctl clear Dynamic_Routing_VRF "$red" export_tables \
+    -- set Logical_Router_Port gw options:dynamic-routing-redistribute=connected
+OVN_ROUTE_EQUAL([ovnvrf1801], [blackhole 192.0.2.0/24 proto ovn metric 1000])
+OVN_ROUTE_EQUAL([ovn-blue], [])
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" export_ports=$gw
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 192.0.2.0/24 proto ovn metric 1000])
+check ovn-nbctl clear Dynamic_Routing_VRF "$red" export_ports
+OVN_ROUTE_EQUAL([ovnvrf1801], [])
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 192.0.2.0/24 proto ovn metric 1000])
+check ovn-nbctl remove Logical_Router_Port gw options dynamic-routing-redistribute
+OVN_ROUTE_EQUAL([ovn-blue], [])
+
 # The same prefix and next hop on the same LRP are independent per VRF.
 a=$(fetch_column Dynamic_Routing_VRF _uuid table_id=1801)
 b=$(fetch_column Dynamic_Routing_VRF _uuid table_id=1802)
