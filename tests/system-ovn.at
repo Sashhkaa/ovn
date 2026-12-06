@@ -16691,6 +16691,8 @@ blue=$(ovn-nbctl --bare --columns=_uuid find Dynamic_Routing_VRF name=ovn-blue)
 check ovn-nbctl set Dynamic_Routing_VRF "$blue" \
     options:dynamic-routing-maintain-vrf=true
 OVS_WAIT_UNTIL([ip -d link show ovn-blue | grep -q 'vrf table 1802'])
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" table_id=1803
+OVS_WAIT_UNTIL([ip -d link show ovn-blue | grep -q 'vrf table 1803'])
 
 # Select static contributors by both table and port.
 red=$(ovn-nbctl --bare --columns=_uuid find Dynamic_Routing_VRF table_id=1801)
@@ -16735,18 +16737,38 @@ OVN_ROUTE_EQUAL([ovn-blue], [blackhole 192.0.2.0/24 proto ovn metric 1000])
 check ovn-nbctl clear Dynamic_Routing_VRF "$red" export_ports
 OVN_ROUTE_EQUAL([ovnvrf1801], [])
 OVN_ROUTE_EQUAL([ovn-blue], [blackhole 192.0.2.0/24 proto ovn metric 1000])
+
+# An invalid device name makes VRF creation fail.  Red keeps the shared
+# table active, but blue must neither export its subnet nor learn routes
+# from subsequent netlink updates.
+check ovn-nbctl --wait=hv set Dynamic_Routing_VRF "$blue" \
+    name=bad/vrf table_id=1801
+OVS_WAIT_WHILE([ip link show ovn-blue])
+OVN_ROUTE_EQUAL([ovnvrf1801], [])
+check ip route add 203.0.113.0/24 via 192.0.2.2 dev lo onlink \
+    vrf ovnvrf1801 proto zebra
+on_exit "ip route del 203.0.113.0/24 table 1801 proto zebra 2>/dev/null || :"
+wait_row_count Learned_Route 1 vrf=$red
+check_row_count Learned_Route 0 vrf=$blue
+check ip route del 203.0.113.0/24 vrf ovnvrf1801
+wait_row_count Learned_Route 0
+
+# Correcting the configuration resumes route exchange.
+check ovn-nbctl --wait=hv set Dynamic_Routing_VRF "$blue" \
+    name=ovn-blue table_id=1803
+OVS_WAIT_UNTIL([ip link show ovn-blue])
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 192.0.2.0/24 proto ovn metric 1000])
 check ovn-nbctl remove Logical_Router_Port gw options dynamic-routing-redistribute
 OVN_ROUTE_EQUAL([ovn-blue], [])
 
 # The same prefix and next hop on the same LRP are independent per VRF.
 a=$(fetch_column Dynamic_Routing_VRF _uuid table_id=1801)
-b=$(fetch_column Dynamic_Routing_VRF _uuid table_id=1802)
+b=$(fetch_column Dynamic_Routing_VRF _uuid table_id=1803)
 for dev in ovnvrf1801 ovn-blue; do
     check ip route add 203.0.113.0/24 via 192.0.2.2 dev lo onlink \
         vrf "$dev" proto zebra
 done
-on_exit "ip route del 203.0.113.0/24 table 1801 proto zebra 2>/dev/null || :"
-on_exit "ip route del 203.0.113.0/24 table 1802 proto zebra 2>/dev/null || :"
+on_exit "ip route del 203.0.113.0/24 table 1803 proto zebra 2>/dev/null || :"
 wait_row_count Learned_Route 1 vrf=$a
 wait_row_count Learned_Route 1 vrf=$b
 check ovn-nbctl set Dynamic_Routing_VRF "$blue" \
@@ -16776,7 +16798,16 @@ OVS_WAIT_UNTIL([ip link show ovn-blue])
 check_row_count Dynamic_Routing_VRF 0 name=ovn-late
 AT_CHECK([ip link show ovn-late], [0], [ignore])
 
-check ovn-nbctl lr-vrf-del r 1802
+# Turning off maintenance relinquishes the named device.  Route exchange
+# continues on the configured table without requiring that device name.
+check ovn-nbctl --wait=hv set Dynamic_Routing_VRF "$blue" \
+    table_id=1804 name=ovn-ignored \
+    options:dynamic-routing-maintain-vrf=false
+AT_CHECK([ip link show ovn-late], [0], [ignore])
+AT_CHECK([test ! -e /sys/class/net/ovn-ignored])
+# OVN deletes the former managed device when it relinquishes ownership.
+OVS_WAIT_WHILE([ip link show ovn-blue])
+check ovn-nbctl lr-vrf-del r 1804
 
 # Disabling dynamic routing withdraws all managed devices.  Removing
 # the last explicit VRF restores the original router configuration.
@@ -16791,7 +16822,8 @@ OVS_WAIT_WHILE([ip link show ovnvrf1801])
 OVN_CLEANUP_CONTROLLER([hv1])
 OVN_CLEANUP_NORTHD
 as
-OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+OVS_TRAFFIC_VSWITCHD_STOP(["/Unable to maintain VRF bad.*vrf/d
+/failed to query port patch-.*/d
 /Failed to acquire.*/d
 /connection dropped.*/d"])
 AT_CLEANUP

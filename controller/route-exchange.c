@@ -22,6 +22,7 @@
 #include <stdbool.h>
 
 #include "hmapx.h"
+#include "simap.h"
 #include "openvswitch/poll-loop.h"
 #include "openvswitch/vlog.h"
 #include "openvswitch/list.h"
@@ -63,7 +64,7 @@ struct route_exchange_state {
 
 static struct hmap _maintained_route_tables =
     HMAP_INITIALIZER(&_maintained_route_tables);
-static struct sset _maintained_vrfs = SSET_INITIALIZER(&_maintained_vrfs);
+static struct simap _maintained_vrfs = SIMAP_INITIALIZER(&_maintained_vrfs);
 
 struct route_entry {
     struct hmap_node hmap_node;
@@ -405,6 +406,7 @@ struct advertised_routes_entry {
     /* VRFs sharing this Linux routing table, across all datapaths. */
     struct hmapx vrfs;
     uint32_t table_id;
+    bool has_unmanaged_vrf;
 };
 
 /* Group local VRFs by Linux table ID for route synchronization. */
@@ -430,6 +432,7 @@ advertised_routes_add(struct hmap *advertised_routes,
         hmap_insert(advertised_routes, &entry->node, hash);
     }
 
+    entry->has_unmanaged_vrf |= av->vrf && !av->maintain_vrf;
     hmapx_add(&entry->vrfs, CONST_CAST(void *, av));
 }
 
@@ -676,9 +679,35 @@ withdraw_inactive_routes(const struct route_exchange_ctx_in *in,
     }
 }
 
+/* Recreate a managed device when its configured table changes. */
+static int
+ensure_vrf(const struct advertise_vrf_entry *av, struct simap *previous)
+{
+    const char *name = av->vrf_name;
+    uint32_t current_id = simap_get(&_maintained_vrfs, name);
+    if (current_id) {
+        return current_id == av->table_id ? 0 : EEXIST;
+    }
+
+    uint32_t old_id = simap_get(previous, name);
+    if (old_id == av->table_id) {
+        return 0;
+    }
+    if (old_id) {
+        int err = re_nl_delete_vrf(name);
+        if (err && err != ENODEV) {
+            return err;
+        }
+        simap_find_and_delete(previous, name);
+    }
+
+    int err = re_nl_create_vrf(name, av->table_id);
+    return err == EEXIST ? 0 : err;
+}
+
 static bool
 activate_vrf(const struct advertise_vrf_entry *av,
-             struct sset *old_maintained_vrfs)
+             struct simap *old_maintained_vrfs)
 {
     uint32_t table_id = av->table_id;
     if (!TABLE_ID_VALID(table_id)) {
@@ -689,24 +718,29 @@ activate_vrf(const struct advertise_vrf_entry *av,
     }
 
     if (av->maintain_vrf) {
-        if (!sset_contains(old_maintained_vrfs, av->vrf_name)) {
-            int error = re_nl_create_vrf(av->vrf_name, table_id);
-            if (error && error != EEXIST) {
-                VLOG_WARN_RL(&rl,
-                             "Unable to create VRF %s for datapath "
-                             UUID_FMT": %s.", av->vrf_name,
-                             UUID_ARGS(&av->datapath->db->header_.uuid),
-                             ovs_strerror(error));
-                SET_ROUTE_EXCHANGE_NL_STATUS(error);
-                return false;
+        int error = ensure_vrf(av, old_maintained_vrfs);
+        if (error) {
+            VLOG_WARN_RL(&rl, "Unable to maintain VRF %s (table %"PRIu32
+                         ") for datapath "UUID_FMT": %s.", av->vrf_name,
+                         table_id, UUID_ARGS(&av->datapath->db->header_.uuid),
+                         ovs_strerror(error));
+            /* Keep ownership if deleting the previous device failed. */
+            uint32_t old_id = simap_get(old_maintained_vrfs, av->vrf_name);
+            if (old_id && !simap_contains(&_maintained_vrfs,
+                                         av->vrf_name)) {
+                simap_put(&_maintained_vrfs, av->vrf_name, old_id);
             }
+            /* Configuration conflicts must not cause a busy retry. */
+            if (error != EEXIST && error != EINVAL) {
+                SET_ROUTE_EXCHANGE_NL_STATUS(error);
+            }
+            return false;
         }
-        sset_add(&_maintained_vrfs, av->vrf_name);
-    } else {
-        /* A previous maintain-vrf flag was removed. We should therefore
-         * also not delete it even if we created it previously. */
-        sset_find_and_delete(&_maintained_vrfs, av->vrf_name);
-        sset_find_and_delete(old_maintained_vrfs, av->vrf_name);
+        simap_put(&_maintained_vrfs, av->vrf_name, table_id);
+    } else if (!av->vrf) {
+        /* Relinquish ownership without removing the device.  Another
+         * router may still request management of the same VRF. */
+        simap_find_and_delete(old_maintained_vrfs, av->vrf_name);
     }
     return true;
 }
@@ -717,8 +751,8 @@ route_exchange_run(struct route_exchange_state *state,
                    struct route_exchange_ctx_out *r_ctx_out)
 {
     struct hmap advertised_routes = HMAP_INITIALIZER(&advertised_routes);
-    struct sset old_maintained_vrfs = SSET_INITIALIZER(&old_maintained_vrfs);
-    sset_swap(&_maintained_vrfs, &old_maintained_vrfs);
+    struct simap old_maintained_vrfs = SIMAP_INITIALIZER(&old_maintained_vrfs);
+    simap_swap(&_maintained_vrfs, &old_maintained_vrfs);
     struct hmap old_maintained_route_table =
         HMAP_INITIALIZER(&old_maintained_route_table);
     hmap_swap(&_maintained_route_tables, &old_maintained_route_table);
@@ -787,19 +821,23 @@ route_exchange_run(struct route_exchange_state *state,
     hmap_destroy(&old_maintained_route_table);
 
     /* Remove VRFs previously maintained by us not found in the above loop. */
-    const char *vrf_name;
-    SSET_FOR_EACH_SAFE (vrf_name, &old_maintained_vrfs) {
-        if (!sset_contains(&_maintained_vrfs, vrf_name)) {
-            error = re_nl_delete_vrf(vrf_name);
+    struct simap_node *vrf;
+    SIMAP_FOR_EACH (vrf, &old_maintained_vrfs) {
+        const struct advertised_routes_entry *entry =
+            advertised_routes_find(&advertised_routes, vrf->data);
+        /* An explicit unmanaged VRF relinquishes ownership by table ID. */
+        if (entry && entry->has_unmanaged_vrf) {
+            continue;
+        }
+        if (!simap_contains(&_maintained_vrfs, vrf->name)) {
+            error = re_nl_delete_vrf(vrf->name);
             if (error && error != ENODEV) {
-                /* If netlink transaction fails, we will retry next time. */
-                sset_add(&_maintained_vrfs, vrf_name);
+                simap_put(&_maintained_vrfs, vrf->name, vrf->data);
                 SET_ROUTE_EXCHANGE_NL_STATUS(error);
             }
         }
-        sset_delete(&old_maintained_vrfs, SSET_NODE_FROM_NAME(vrf_name));
     }
-    sset_destroy(&old_maintained_vrfs);
+    simap_destroy(&old_maintained_vrfs);
     advertised_routes_destroy(&advertised_routes);
 }
 
@@ -811,9 +849,9 @@ route_exchange_cleanup_vrfs(void)
         re_nl_cleanup_routes(mrt->table_id);
     }
 
-    const char *vrf_name;
-    SSET_FOR_EACH (vrf_name, &_maintained_vrfs) {
-        re_nl_delete_vrf(vrf_name);
+    struct simap_node *vrf;
+    SIMAP_FOR_EACH (vrf, &_maintained_vrfs) {
+        re_nl_delete_vrf(vrf->name);
     }
 }
 
@@ -825,12 +863,7 @@ route_exchange_destroy(void)
         free(mrt);
     }
 
-    const char *vrf_name;
-    SSET_FOR_EACH_SAFE (vrf_name, &_maintained_vrfs) {
-        sset_delete(&_maintained_vrfs, SSET_NODE_FROM_NAME(vrf_name));
-    }
-
-    sset_destroy(&_maintained_vrfs);
+    simap_destroy(&_maintained_vrfs);
     hmap_destroy(&_maintained_route_tables);
 }
 
