@@ -3348,6 +3348,93 @@ tcp.flags = RST;
     </column>
   </table>
 
+  <table name="Dynamic_Routing_VRF" title="Dynamic routing VRFs">
+    <p>
+      Each row describes how a logical router exchanges routes with a
+      Linux VRF.  <code>ovn-northd</code> copies the configuration from the
+      <ref table="Dynamic_Routing_VRF" db="OVN_Northbound"/> table and
+      resolves logical router ports to <ref table="Port_Binding"/> records.
+    </p>
+
+    <p>
+      Only relevant if <ref column="options" key="dynamic-routing"
+      table="Logical_Router" db="OVN_Northbound"/> on the respective logical
+      router is set to <code>true</code>.
+    </p>
+
+    <column name="name">
+      The Linux VRF interface name.  Only used when
+      <ref column="options" key="dynamic-routing-maintain-vrf"/> is set to
+      <code>true</code>.
+    </column>
+
+    <column name="table_id">
+      The Linux routing table ID associated with the VRF.  This column is
+      required.
+    </column>
+
+    <column name="import_tables">
+      Logical router route tables that receive routes learned from this VRF.
+      The empty string denotes the default route table.
+    </column>
+
+    <column name="export_tables">
+      Logical router route tables whose static routes are eligible for export
+      to this VRF.
+      Use <code>main</code> to select the default OVN route table.
+      Empty strings select no table.
+    </column>
+
+    <column name="export_ports">
+      Ports whose route advertisements are eligible for export to this VRF.
+    </column>
+
+    <column name="gateway_ports">
+      Ports through which the router exchanges routes with this VRF.
+    </column>
+
+    <column name="options" key="dynamic-routing-no-learning"
+            type='{"type": "boolean"}'>
+      <p>
+        Only relevant if <ref column="options" key="dynamic-routing"
+        table="Logical_Router" db="OVN_Northbound"/> on the respective logical
+        router is set to <code>true</code>.
+      </p>
+
+      <p>
+        When set to <code>true</code>, this option disables adding routes to
+        <ref table="Learned_Route"/> for this VRF and removes its existing
+        learned routes.  The default is <code>false</code>.  Copied from the
+        <ref column="options" key="dynamic-routing-no-learning"
+        table="Dynamic_Routing_VRF" db="OVN_Northbound"/> option.
+      </p>
+
+      <p>
+        Learning is also subject to
+        <ref column="options" key="dynamic-routing-no-learning"
+        table="Port_Binding"/> on each gateway port.
+      </p>
+    </column>
+
+    <column name="options" key="dynamic-routing-maintain-vrf"
+            type='{"type": "boolean"}'>
+      <p>
+        Only relevant if <ref column="options" key="dynamic-routing"
+        table="Logical_Router" db="OVN_Northbound"/> on the respective logical
+        router is set to <code>true</code>.
+      </p>
+
+      <p>
+        When set to <code>true</code>, <code>ovn-controller</code> creates
+        and maintains a Linux VRF on each chassis that participates in route
+        exchange through <ref column="gateway_ports"/>.  The default is
+        <code>false</code>.  Copied from the
+        <ref column="options" key="dynamic-routing-maintain-vrf"
+        table="Dynamic_Routing_VRF" db="OVN_Northbound"/> option.
+      </p>
+    </column>
+  </table>
+
   <table name="Datapath_Binding" title="Physical-Logical Datapath Bindings">
     <p>
       Each row in this table represents a logical datapath, which implements a
@@ -3363,6 +3450,13 @@ tcp.flags = RST;
       column="tunnel_key"/>.  The rest of the data in this table does not
       affect packet forwarding.
     </p>
+
+    <column name="dynamic_routing_vrfs">
+      The <ref table="Dynamic_Routing_VRF"/> records configured on this
+      logical router.  When dynamic routing is enabled, these records
+      replace the implicit router VRF.  A router port can participate in
+      more than one VRF.
+    </column>
 
     <column name="tunnel_key">
       The tunnel key value to which the logical datapath is bound.

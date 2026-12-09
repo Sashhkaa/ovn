@@ -1217,6 +1217,61 @@
       </dd>
     </dl>
 
+    <h2>Logical Router Dynamic Routing VRF Commands</h2>
+
+    <dl>
+      <dt>[<code>--may-exist</code>] <code>lr-vrf-add</code>
+        <var>router</var> <var>table_id</var> [<var>key=value</var>]...</dt>
+      <dd>
+        Adds a dynamic routing VRF to <var>router</var>.  The Linux routing
+        table ID must be between 1 and 4294967295.
+        The VRF is only used when <code>options:dynamic-routing</code> on
+        <var>router</var> is set to <code>true</code>.
+        <p>
+          Use <code>name=</code><var>name</var> to specify the Linux device
+          name when OVN manages the VRF.
+        </p>
+        <p>
+          Use <code>options:dynamic-routing-no-learning=true</code> to
+          disable learning and remove learned routes for this VRF.
+          Use <code>options:dynamic-routing-maintain-vrf=true</code> to have
+          <code>ovn-controller</code> maintain the Linux VRF on participating
+          chassis.  Both options default to <code>false</code>.  See
+          <code>ovn-nb</code>(5) for details.
+        </p>
+        <p>
+          Repeat <code>gateway-port=</code><var>port</var> for ports through
+          which routes are exchanged and
+          <code>export-port=</code><var>port</var> for ports whose routes may
+          be advertised.  Each port must belong to the router and can be
+          specified by name or UUID.
+        </p>
+        <p>
+          Repeat <code>import-table=</code><var>table</var> for each OVN route
+          table that receives learned routes and
+          <code>export-table=</code><var>table</var> for each table from which
+          static routes may be advertised.  Use <code>main</code> to select
+          the default OVN route table.  Empty values are ignored.  If no tables
+          are selected, no routes are imported or no static routes are exported
+          in the corresponding direction.
+        </p>
+      </dd>
+      <dt>[<code>--if-exists</code>] <code>lr-vrf-del</code>
+        <var>router</var> <var>table_id</var></dt>
+      <dd>
+        Removes the VRF with this Linux routing table ID from the router.
+        With <code>--if-exists</code>, a missing VRF is ignored.
+      </dd>
+      <dt><code>lr-vrf-list</code> <var>router</var></dt>
+      <dd>
+        Lists the explicitly configured VRFs on <var>router</var>, one per
+        line, sorted by numeric Linux table ID.  Each line starts with the
+        table ID followed by the settings in <code>lr-vrf-add</code> syntax.
+        Ports are shown by name.  <code>main</code> denotes the default OVN
+        route table.  Empty table names select no table.
+      </dd>
+    </dl>
+
     <h2>Logical Router Static Route Commands</h2>
 
     <dl>

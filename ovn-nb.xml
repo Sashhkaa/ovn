@@ -3343,10 +3343,118 @@ or
     </group>
   </table>
 
+  <table name="Dynamic_Routing_VRF" title="Dynamic routing VRFs">
+    <p>
+      Each row describes how a logical router exchanges routes with a
+      Linux VRF.
+    </p>
+
+    <p>
+      Only relevant if <ref column="options" key="dynamic-routing"
+      table="Logical_Router"/> on the respective logical router is set to
+      <code>true</code>.
+    </p>
+
+    <p>
+      Each row must belong to a single logical router.
+      <code>ovn-northd</code> ignores rows referenced by multiple routers.
+      Port references outside the router are ignored.
+    </p>
+
+    <column name="name">
+      <p>
+        Only relevant if <ref column="options"
+        key="dynamic-routing-maintain-vrf"/> is set to <code>true</code>.
+      </p>
+
+      <p>
+        The interface name of the Linux VRF.  If unset, the name is
+        <code>ovnvrf</code> followed by <ref column="table_id"/> in decimal.
+        For ten-digit IDs the prefix is shortened to <code>ovnvr</code> to
+        fit the Linux interface name limit.
+      </p>
+    </column>
+
+    <column name="table_id">
+      The Linux routing table ID associated with the VRF.  This column is
+      required.
+    </column>
+
+    <column name="import_tables">
+      Logical router route tables that receive routes learned from this VRF.
+      The empty string denotes the default route table.
+    </column>
+
+    <column name="export_tables">
+      Logical router route tables eligible for export to this VRF.
+      The empty string denotes the default route table.
+    </column>
+
+    <column name="export_ports">
+      Ports whose route advertisements are eligible for export to this VRF.
+    </column>
+
+    <column name="gateway_ports">
+      Ports through which the router exchanges routes with this VRF.
+    </column>
+
+    <column name="options" key="dynamic-routing-no-learning"
+            type='{"type": "boolean"}'>
+      <p>
+        Only relevant if <ref column="options" key="dynamic-routing"
+        table="Logical_Router"/> on the respective logical router is set to
+        <code>true</code>.
+      </p>
+
+      <p>
+        When set to <code>true</code>, this option disables route learning
+        for this VRF and removes its learned routes.  The default is
+        <code>false</code>.
+      </p>
+
+      <p>
+        Learning is also subject to the effective
+        <ref column="options" key="dynamic-routing-no-learning"
+        table="Logical_Router_Port"/> setting on each gateway port, which
+        defaults to the setting on the logical router.
+      </p>
+    </column>
+
+    <column name="options" key="dynamic-routing-maintain-vrf"
+            type='{"type": "boolean"}'>
+      <p>
+        Only relevant if <ref column="options" key="dynamic-routing"
+        table="Logical_Router"/> on the respective logical router is set to
+        <code>true</code>.
+      </p>
+
+      <p>
+        When set to <code>true</code>, <code>ovn-controller</code> creates
+        and maintains the Linux VRF on each chassis that participates in
+        route exchange through <ref column="gateway_ports"/>.  The default
+        is <code>false</code>.
+      </p>
+
+      <p>
+        Clearing the option while the chassis continues route exchange for
+        the same Linux routing table relinquishes management without
+        deleting the device.  While the option is enabled,
+        <code>ovn-controller</code> removes the device when it is no longer
+        needed.  This can also remove a pre-existing VRF selected by
+        <ref column="name"/>.
+      </p>
+    </column>
+  </table>
+
   <table name="Logical_Router" title="L3 logical router">
     <p>
       Each row represents one L3 logical router.
     </p>
+
+    <column name="dynamic_routing_vrfs">
+      VRFs configured for dynamic routing on this logical router.
+      A router port can participate in more than one VRF.
+    </column>
 
     <column name="ports">
       The router's ports.

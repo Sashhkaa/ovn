@@ -4013,3 +4013,45 @@ check_row_count nb:NAT 1
 check ovn-nbctl --if-exists lr-nat-del lr0 snat
 check_row_count nb:NAT 1
 ])
+
+OVN_NBCTL_TEST([ovn_nbctl_lr_vrf], [logical router VRFs], [
+AT_CHECK([ovn-nbctl lr-add r -- lr-add other \
+    -- lrp-add r gw 00:00:00:00:00:01 192.0.2.1/24 \
+    -- lr-vrf-add r 101 gateway-port=gw import-table=blue import-table=main \
+    -- lr-vrf-add r 4294967295 -- lr-vrf-add other 101])
+gw=$(ovn-nbctl get Logical_Router_Port gw _uuid)
+AT_CHECK([ovn-nbctl lr-vrf-add r 102 export-port="$gw" name=blue \
+    export-table=red options:dynamic-routing-maintain-vrf=true])
+AT_CHECK([ovn-nbctl --may-exist lr-vrf-add r 102 name=ignored])
+AT_CHECK([ovn-nbctl lr-vrf-list r], [0], [dnl
+101 gateway-port=gw import-table=blue import-table=main
+102 name=blue export-port=gw export-table=red options:dynamic-routing-maintain-vrf=true
+4294967295
+])
+AT_CHECK([ovn-nbctl lr-vrf-add r 101], [1], [], [ignore])
+AT_CHECK([ovn-nbctl lr-vrf-add r 0], [1], [], [ignore])
+AT_CHECK([ovn-nbctl lr-vrf-add r 4294967296], [1], [], [ignore])
+AT_CHECK([ovn-nbctl lr-vrf-add other 102 gateway-port=gw], [1], [], [ignore])
+AT_CHECK([ovn-nbctl lr-vrf-add r 103 unknown=value], [1], [], [ignore])
+AT_CHECK([ovn-nbctl lr-vrf-del r 101 -- lr-vrf-del r 102 \
+    -- lr-vrf-del r 4294967295])
+AT_CHECK([ovn-nbctl lr-vrf-list r])
+AT_CHECK([ovn-nbctl lr-vrf-list other], [0], [101
+])
+AT_CHECK([ovn-nbctl lr-vrf-add r 10 -- lr-vrf-add r 2 \
+    'import-table=tenant blue' -- lr-vrf-list r -- lr-vrf-del r 10 \
+    -- lr-vrf-del r 2 -- lr-vrf-list r], [0], [dnl
+2 import-table="tenant blue"
+10
+])
+AT_CHECK([ovn-nbctl lr-vrf-del r 101], [1], [], [ignore])
+AT_CHECK([ovn-nbctl --if-exists lr-vrf-del r 101])
+AT_CHECK([ovn-nbctl --bare --columns=table_id list Dynamic_Routing_VRF],
+         [0], [101
+])
+# The deleted row must not be visible to commands later in the same
+# transaction.
+AT_CHECK([ovn-nbctl lr-vrf-add r 55 -- lr-vrf-del r 55 \
+    -- list Dynamic_Routing_VRF | grep -c table_id], [0], [1
+])
+])

@@ -459,6 +459,14 @@ Logical router port commands:\n\
                             of PORT will be encapsulated or not\n\
                             ('overlay' or 'bridged')\n\
 \n\
+Dynamic routing VRF commands:\n\
+  [--may-exist] lr-vrf-add ROUTER TABLE_ID [KEY=VALUE]...\n\
+                            add a VRF with optional name, gateway-port,\n\
+                            export-port, import-table, export-table, options:KEY\n\
+  [--if-exists] lr-vrf-del ROUTER TABLE_ID\n\
+                            remove a VRF from ROUTER\n\
+  lr-vrf-list ROUTER        list configured VRFs on ROUTER\n\
+\n\
 Route commands:\n\
   [--may-exist] [--policy=POLICY] [--ecmp] [--ecmp-symmetric-reply]\n\
   [--override-connected] [--route-table=ROUTE_TABLE] [--bfd]\n\
@@ -6403,6 +6411,334 @@ lrp_to_lr(struct ctl_context *ctx,
                      lrp->name);
 }
 
+static void
+nbctl_pre_lr_vrf(struct ctl_context *ctx)
+{
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_logical_router_col_name);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_logical_router_col_dynamic_routing_vrfs);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_dynamic_routing_vrf_col_table_id);
+}
+
+static void
+nbctl_pre_lr_vrf_list(struct ctl_context *ctx)
+{
+    nbctl_pre_lr_vrf(ctx);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_logical_router_port_col_name);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_dynamic_routing_vrf_col_name);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_dynamic_routing_vrf_col_options);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_dynamic_routing_vrf_col_import_tables);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_dynamic_routing_vrf_col_export_tables);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_dynamic_routing_vrf_col_export_ports);
+    ovsdb_idl_add_column(ctx->idl,
+                         &nbrec_dynamic_routing_vrf_col_gateway_ports);
+}
+
+static void
+nbctl_pre_lr_vrf_add(struct ctl_context *ctx)
+{
+    nbctl_pre_context(ctx);
+    nbctl_pre_lr_vrf_list(ctx);
+}
+
+static struct nbrec_dynamic_routing_vrf *
+lr_vrf_create(struct ctl_context *ctx, const struct nbrec_logical_router *lr,
+              int64_t id, char *const *settings, size_t n_settings)
+{
+    struct nbrec_dynamic_routing_vrf *vrf = NULL;
+    const char *name = NULL;
+    char *key = NULL;
+    char *error = NULL;
+    struct smap options = SMAP_INITIALIZER(&options);
+    const char **imports = xmalloc(n_settings * sizeof *imports);
+    const char **exports = xmalloc(n_settings * sizeof *exports);
+    struct nbrec_logical_router_port **ports, **gateways;
+    ports = xmalloc(n_settings * sizeof *ports);
+    gateways = xmalloc(n_settings * sizeof *gateways);
+    size_t ni = 0, ne = 0, np = 0, ng = 0;
+
+    for (size_t i = 0; i < n_settings; i++) {
+        const char *arg = settings[i];
+        const char *eq = strchr(arg, '=');
+        if (!eq) {
+            ctl_error(ctx, "expected KEY=VALUE, got %s", arg);
+            goto out;
+        }
+        free(key);
+        key = xmemdup0(arg, eq - arg);
+        const char *value = eq + 1;
+        if (!strcmp(key, "name")) {
+            if (name || !*value) {
+                ctl_error(ctx, "expected a single nonempty VRF name");
+                goto out;
+            }
+            name = value;
+        } else if (!strcmp(key, "import-table")) {
+            imports[ni++] = value;
+        } else if (!strcmp(key, "export-table")) {
+            exports[ne++] = value;
+        } else if (!strncmp(key, "options:", 8) && key[8]) {
+            smap_replace(&options, key + 8, value);
+        } else if (!strcmp(key, "gateway-port") ||
+                   !strcmp(key, "export-port")) {
+            const struct nbrec_logical_router_port *port;
+            const struct nbrec_logical_router *owner;
+            error = lrp_by_name_or_uuid(ctx, value, true, &port);
+            if (!error) {
+                error = lrp_to_lr(ctx, port, &owner);
+            }
+            if (error) {
+                ctx->error = error;
+                goto out;
+            }
+            if (owner != lr) {
+                ctl_error(ctx, "port %s does not belong to router %s",
+                          value, lr->name);
+                goto out;
+            }
+            struct nbrec_logical_router_port *p =
+                CONST_CAST(struct nbrec_logical_router_port *, port);
+            if (!strcmp(key, "gateway-port")) {
+                gateways[ng++] = p;
+            } else {
+                ports[np++] = p;
+            }
+        } else {
+            ctl_error(ctx, "unknown VRF setting %s", arg);
+            goto out;
+        }
+    }
+
+    vrf = nbrec_dynamic_routing_vrf_insert(ctx->txn);
+    nbrec_dynamic_routing_vrf_set_table_id(vrf, id);
+    if (name) {
+        nbrec_dynamic_routing_vrf_set_name(vrf, name);
+    }
+    nbrec_dynamic_routing_vrf_set_options(vrf, &options);
+    nbrec_dynamic_routing_vrf_set_import_tables(vrf, imports, ni);
+    nbrec_dynamic_routing_vrf_set_export_tables(vrf, exports, ne);
+    nbrec_dynamic_routing_vrf_set_export_ports(vrf, ports, np);
+    nbrec_dynamic_routing_vrf_set_gateway_ports(vrf, gateways, ng);
+
+out:
+    free(key);
+    smap_destroy(&options);
+    free(imports);
+    free(exports);
+    free(ports);
+    free(gateways);
+    return vrf;
+}
+
+static char * OVS_WARN_UNUSED_RESULT
+lr_vrf_lookup(const struct nbrec_logical_router *lr, const char *id,
+              long long *table_id,
+              const struct nbrec_dynamic_routing_vrf **vrfp)
+{
+    *vrfp = NULL;
+
+    if (!str_to_llong(id, 10, table_id) || *table_id < 1
+        || *table_id > UINT32_MAX) {
+        return xasprintf("invalid VRF table ID %s", id);
+    }
+
+    for (size_t i = 0; i < lr->n_dynamic_routing_vrfs; i++) {
+        const struct nbrec_dynamic_routing_vrf *vrf =
+            lr->dynamic_routing_vrfs[i];
+        if (vrf->table_id != *table_id) {
+            continue;
+        }
+        if (*vrfp) {
+            return xasprintf("multiple VRFs with table ID %lld on %s",
+                             *table_id, lr->name);
+        }
+        *vrfp = vrf;
+    }
+    return NULL;
+}
+
+static void
+nbctl_lr_vrf_add(struct ctl_context *ctx)
+{
+    const struct nbrec_logical_router *lr = NULL;
+    char *error = lr_by_name_or_uuid(ctx, ctx->argv[1], true, &lr);
+    if (error) {
+        ctx->error = error;
+        return;
+    }
+
+    long long id;
+    const struct nbrec_dynamic_routing_vrf *existing;
+    error = lr_vrf_lookup(lr, ctx->argv[2], &id, &existing);
+    if (error) {
+        ctx->error = error;
+        return;
+    }
+    if (existing) {
+        if (!shash_find(&ctx->options, "--may-exist")) {
+            ctl_error(ctx, "VRF %lld already exists on %s", id, lr->name);
+        }
+        return;
+    }
+
+    struct nbrec_dynamic_routing_vrf *vrf =
+        lr_vrf_create(ctx, lr, id, &ctx->argv[3], ctx->argc - 3);
+    if (!vrf) {
+        return;
+    }
+
+    size_t n = lr->n_dynamic_routing_vrfs;
+    struct nbrec_dynamic_routing_vrf **vrfs = xmalloc((n + 1) * sizeof *vrfs);
+    if (n) {
+        memcpy(vrfs, lr->dynamic_routing_vrfs, n * sizeof *vrfs);
+    }
+    vrfs[n] = vrf;
+    nbrec_logical_router_set_dynamic_routing_vrfs(lr, vrfs, n + 1);
+    free(vrfs);
+}
+
+static void
+nbctl_lr_vrf_del(struct ctl_context *ctx)
+{
+    const struct nbrec_logical_router *lr = NULL;
+    char *error = lr_by_name_or_uuid(ctx, ctx->argv[1], true, &lr);
+    if (error) {
+        ctx->error = error;
+        return;
+    }
+
+    long long id;
+    const struct nbrec_dynamic_routing_vrf *vrf;
+    error = lr_vrf_lookup(lr, ctx->argv[2], &id, &vrf);
+    if (error) {
+        ctx->error = error;
+        return;
+    }
+    if (!vrf) {
+        if (!shash_find(&ctx->options, "--if-exists")) {
+            ctl_error(ctx, "VRF %lld does not exist on %s", id, lr->name);
+        }
+        return;
+    }
+
+    size_t n = lr->n_dynamic_routing_vrfs;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (lr->dynamic_routing_vrfs[i] == vrf) {
+            break;
+        }
+    }
+    ovs_assert(i < n);
+
+    struct nbrec_dynamic_routing_vrf **vrfs =
+        xmemdup(lr->dynamic_routing_vrfs, n * sizeof *vrfs);
+    vrfs[i] = vrfs[n - 1];
+    nbrec_logical_router_set_dynamic_routing_vrfs(lr, vrfs, n - 1);
+    free(vrfs);
+
+    /* Remove the row from the IDL view too, so that commands later in this
+     * transaction do not see it.  The server garbage collects it once the
+     * last strong reference is gone. */
+    nbrec_dynamic_routing_vrf_delete(vrf);
+}
+
+static int
+lr_vrf_cmp(const void *a_, const void *b_)
+{
+    const struct nbrec_dynamic_routing_vrf *a =
+        *(struct nbrec_dynamic_routing_vrf *const *) a_;
+    const struct nbrec_dynamic_routing_vrf *b =
+        *(struct nbrec_dynamic_routing_vrf *const *) b_;
+    int64_t id_a = a->table_id;
+    int64_t id_b = b->table_id;
+
+    if (id_a != id_b) {
+        return id_a < id_b ? -1 : 1;
+    }
+    return uuid_compare_3way(&a->header_.uuid, &b->header_.uuid);
+}
+
+static void
+lr_vrf_print_setting(struct ds *out, const char *key, const char *value)
+{
+    ds_put_format(out, " %s=", key);
+    if (strpbrk(value, " \t\r\n\v\f\"\\")) {
+        json_string_escape(value, out);
+    } else {
+        ds_put_cstr(out, value);
+    }
+}
+
+static void
+lr_vrf_print_ports(struct ds *out, const char *key,
+                   struct nbrec_logical_router_port **ports, size_t n)
+{
+    struct svec names = SVEC_EMPTY_INITIALIZER;
+    for (size_t i = 0; i < n; i++) {
+        svec_add(&names, ports[i]->name);
+    }
+    svec_sort(&names);
+    for (size_t i = 0; i < names.n; i++) {
+        lr_vrf_print_setting(out, key, names.names[i]);
+    }
+    svec_destroy(&names);
+}
+
+static void
+nbctl_lr_vrf_list(struct ctl_context *ctx)
+{
+    const struct nbrec_logical_router *lr = NULL;
+    char *error = lr_by_name_or_uuid(ctx, ctx->argv[1], true, &lr);
+    if (error) {
+        ctx->error = error;
+        return;
+    }
+
+    size_t n = lr->n_dynamic_routing_vrfs;
+    if (!n) {
+        return;
+    }
+    struct nbrec_dynamic_routing_vrf **vrfs =
+        xmemdup(lr->dynamic_routing_vrfs, n * sizeof *vrfs);
+    qsort(vrfs, n, sizeof *vrfs, lr_vrf_cmp);
+
+    struct ds *out = &ctx->output;
+    for (size_t i = 0; i < n; i++) {
+        const struct nbrec_dynamic_routing_vrf *v = vrfs[i];
+        ds_put_format(out, "%"PRId64, v->table_id);
+        if (v->name) {
+            lr_vrf_print_setting(out, "name", v->name);
+        }
+        lr_vrf_print_ports(out, "gateway-port", v->gateway_ports,
+                           v->n_gateway_ports);
+        lr_vrf_print_ports(out, "export-port", v->export_ports,
+                           v->n_export_ports);
+        for (size_t j = 0; j < v->n_import_tables; j++) {
+            lr_vrf_print_setting(out, "import-table", v->import_tables[j]);
+        }
+        for (size_t j = 0; j < v->n_export_tables; j++) {
+            lr_vrf_print_setting(out, "export-table", v->export_tables[j]);
+        }
+        const struct smap_node **options = smap_sort(&v->options);
+        for (size_t j = 0; j < smap_count(&v->options); j++) {
+            char *key = xasprintf("options:%s", options[j]->key);
+            lr_vrf_print_setting(out, key, options[j]->value);
+            free(key);
+        }
+        free(options);
+        ds_put_char(out, '\n');
+    }
+    free(vrfs);
+}
+
 static const char *
 lr_get_name(const struct nbrec_logical_router *lr, char uuid_s[UUID_LEN + 1],
             size_t uuid_s_size)
@@ -9541,6 +9877,13 @@ static const struct ctl_command_syntax nbctl_commands[] = {
       NULL, "", RW },
     { "lrp-get-redirect-type", 1, 1, "PORT", nbctl_pre_lrp_redirect_type,
       nbctl_lrp_get_redirect_type, NULL, "", RO },
+
+    { "lr-vrf-add", 2, INT_MAX, "ROUTER TABLE_ID [KEY=VALUE]...",
+      nbctl_pre_lr_vrf_add, nbctl_lr_vrf_add, NULL, "--may-exist", RW },
+    { "lr-vrf-del", 2, 2, "ROUTER TABLE_ID",
+      nbctl_pre_lr_vrf, nbctl_lr_vrf_del, NULL, "--if-exists", RW },
+    { "lr-vrf-list", 1, 1, "ROUTER", nbctl_pre_lr_vrf_list,
+      nbctl_lr_vrf_list, NULL, "", RO },
 
     /* logical router route commands. */
     { "lr-route-add", 3, 4, "ROUTER PREFIX NEXTHOP [PORT]",
