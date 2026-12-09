@@ -460,6 +460,7 @@ digraph "Incremental-Processing-Engine" {
 	OVS_open_vswitch -> bfd_chassis [[label=""]];
 	SB_chassis -> bfd_chassis [[label=""]];
 	SB_ha_chassis_group -> bfd_chassis [[label=""]];
+	SB_dynamic_routing_vrf [[style=filled, shape=box, fillcolor=white, label="SB_dynamic_routing_vrf"]];
 	SB_advertised_route [[style=filled, shape=box, fillcolor=white, label="SB_advertised_route"]];
 	SB_service_monitor [[style=filled, shape=box, fillcolor=white, label="SB_service_monitor"]];
 	route [[style=filled, shape=box, fillcolor=white, label="route"]];
@@ -468,6 +469,7 @@ digraph "Incremental-Processing-Engine" {
 	SB_ha_chassis_group -> route [[label=""]];
 	SB_port_binding -> route [[label="route_sb_port_binding_data_handler"]];
 	runtime_data -> route [[label="route_runtime_data_handler"]];
+	SB_dynamic_routing_vrf -> route [[label="route_vrf_handler"]];
 	SB_advertised_route -> route [[label="route_sb_advertised_route_data_handler"]];
 	SB_datapath_binding -> route [[label="route_sb_datapath_binding_handler"]];
 	SB_service_monitor -> route [[label="route_sb_service_monitor_handler"]];

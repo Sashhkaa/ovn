@@ -386,21 +386,17 @@ static int route_exchange_nl_status;
 struct advertised_routes_entry {
     struct hmap_node node;
 
-    /* Contains "struct advertise_datapath_entry *" for all datapaths that
-     * advertise routes on this routing table. Multiple datapaths may share a
-     * single table when they use the same dynamic-routing-vrf-id. */
-    struct hmapx datapaths;
+    /* VRFs sharing this Linux routing table, across all datapaths. */
+    struct hmapx vrfs;
     uint32_t table_id;
 };
 
-/* Records that 'ad' distributes routes into the table 'table_id', creating the
- * entry for the table in 'advertised_routes' if it is the first datapath to do
- * so. */
+/* Group local VRFs by Linux table ID for route synchronization. */
 static void
 advertised_routes_add(struct hmap *advertised_routes,
-                      const struct advertise_datapath_entry *ad,
-                      uint32_t table_id)
+                      const struct advertise_vrf_entry *av)
 {
+    uint32_t table_id = av->table_id;
     struct advertised_routes_entry *entry = NULL;
     uint32_t hash = maintained_route_table_hash(table_id);
     HMAP_FOR_EACH_WITH_HASH (entry, node, hash, advertised_routes) {
@@ -412,26 +408,24 @@ advertised_routes_add(struct hmap *advertised_routes,
     if (entry == NULL) {
         entry = xmalloc(sizeof *entry);
         *entry = (struct advertised_routes_entry) {
-            .datapaths = HMAPX_INITIALIZER(&entry->datapaths),
+            .vrfs = HMAPX_INITIALIZER(&entry->vrfs),
             .table_id = table_id,
         };
         hmap_insert(advertised_routes, &entry->node, hash);
     }
 
-    hmapx_add(&entry->datapaths, CONST_CAST(void *, ad));
+    hmapx_add(&entry->vrfs, CONST_CAST(void *, av));
 }
 
-/* Collects the route tables of all datapaths in 'datapaths' ('struct
- * advertise_datapath_entry *') into 'route_tables', so that a routing table
- * shared by several of them is synced as a single authoritative set. */
+/* Synchronize all contributions to a shared Linux table together. */
 static void
-advertised_routes_tables(const struct hmapx *datapaths,
+advertised_routes_tables(const struct hmapx *vrfs,
                          struct vector *route_tables)
 {
-    struct hmapx_node *dp_node;
-    HMAPX_FOR_EACH (dp_node, datapaths) {
-        const struct advertise_datapath_entry *adpe = dp_node->data;
-        const struct hmap *routes = &adpe->routes;
+    struct hmapx_node *vrf_node;
+    HMAPX_FOR_EACH (vrf_node, vrfs) {
+        const struct advertise_vrf_entry *av = vrf_node->data;
+        const struct hmap *routes = &av->routes;
 
         vector_push(route_tables, &routes);
     }
@@ -452,18 +446,17 @@ advertised_routes_find(const struct hmap *advertised_routes, uint32_t table_id)
     return NULL;
 }
 
-/* Maps every routing table OVN distributes routes into to the datapaths that
- * do so. */
 static void
 advertised_routes_build(struct hmap *advertised_routes,
                         const struct hmap *announce_routes)
 {
     const struct advertise_datapath_entry *ad;
     HMAP_FOR_EACH (ad, node, announce_routes) {
-        uint32_t table_id = route_get_table_id(ad->db);
-
-        if (TABLE_ID_VALID(table_id)) {
-            advertised_routes_add(advertised_routes, ad, table_id);
+        const struct advertise_vrf_entry *av;
+        HMAP_FOR_EACH (av, node, &ad->vrfs) {
+            if (av->active) {
+                advertised_routes_add(advertised_routes, av);
+            }
         }
     }
 }
@@ -473,17 +466,17 @@ advertised_routes_destroy(struct hmap *advertised_routes)
 {
     struct advertised_routes_entry *arte;
     HMAP_FOR_EACH_POP (arte, node, advertised_routes) {
-        hmapx_destroy(&arte->datapaths);
+        hmapx_destroy(&arte->vrfs);
         free(arte);
     }
     hmap_destroy(advertised_routes);
 }
 
 /* Turns the routes OVN learns from the table 'rt' into Learned_Route rows of
- * every datapath in 'datapaths' ('struct advertise_datapath_entry *'). */
+ * each VRF using that table. */
 static void
 route_table_resolve_and_sync(
-    struct route_table_state *rt, const struct hmapx *datapaths,
+    struct route_table_state *rt, const struct hmapx *vrfs,
     const struct route_exchange_ctx_in *r_ctx_in,
     struct route_exchange_ctx_out *r_ctx_out)
 {
@@ -499,12 +492,16 @@ route_table_resolve_and_sync(
                             &rt->referenced_nhids);
     }
 
-    struct hmapx_node *dp_node;
-    HMAPX_FOR_EACH (dp_node, datapaths) {
-        const struct advertise_datapath_entry *adpe = dp_node->data;
+    struct hmapx_node *vrf_node;
+    HMAPX_FOR_EACH (vrf_node, vrfs) {
+        const struct advertise_vrf_entry *av = vrf_node->data;
 
-        sb_sync_learned_routes(&received_routes, adpe->db,
-                               &adpe->bound_ports,
+        /* Learned_Route cannot yet distinguish VRFs sharing a gateway. */
+        if (av->vrf) {
+            continue;
+        }
+        sb_sync_learned_routes(&received_routes, av->datapath->db,
+                               &av->bound_ports,
                                r_ctx_in->ovnsb_idl_txn,
                                r_ctx_in->sbrec_port_binding_by_name,
                                r_ctx_in->sbrec_learned_route_by_datapath,
@@ -544,13 +541,13 @@ resync_changed_tables(const struct hmapx *changed_tables,
             advertised_routes_find(&advertised_routes, rt->table_id);
 
         if (!arte) {
-            /* The datapaths distributing routes into the table are not the
+            /* The VRFs distributing routes into the table are not the
              * ones it was synced for. */
             handled = ROUTE_EXCHANGE_UNHANDLED;
             break;
         }
 
-        route_table_resolve_and_sync(rt, &arte->datapaths, r_ctx_in,
+        route_table_resolve_and_sync(rt, &arte->vrfs, r_ctx_in,
                                      r_ctx_out);
     }
 
@@ -624,6 +621,77 @@ route_exchange_handle_nexthop_changes(
     return handled;
 }
 
+/* Explicit VRFs replace the implicit router VRF, including on chassis
+ * with no eligible gateway for the new configuration.  Only the owner
+ * of a port may withdraw routes previously learned through that port. */
+static void
+withdraw_implicit_routes(const struct route_exchange_ctx_in *in,
+                         struct route_exchange_ctx_out *out)
+{
+    struct ovsdb_idl_index *index = in->sbrec_learned_route_by_datapath;
+    const struct tracked_datapath *td;
+    HMAP_FOR_EACH (td, node, in->tracked_datapaths) {
+        if (!td->dp->n_dynamic_routing_vrfs) {
+            continue;
+        }
+        struct sbrec_learned_route *key =
+            sbrec_learned_route_index_init_row(index);
+        sbrec_learned_route_index_set_datapath(key, td->dp);
+        const struct sbrec_learned_route *lr;
+        SBREC_LEARNED_ROUTE_FOR_EACH_EQUAL (lr, key, index) {
+            const struct sbrec_port_binding *pb = lr->logical_port;
+            if (!pb) {
+                continue;
+            }
+            const struct sbrec_port_binding *cr = lport_get_cr_port(
+                in->sbrec_port_binding_by_name, pb, NULL);
+            if (lport_pb_is_chassis_resident(in->chassis, cr ? cr : pb)) {
+                if (in->ovnsb_idl_txn) {
+                    sbrec_learned_route_delete(lr);
+                } else {
+                    out->sb_changes_pending = true;
+                }
+            }
+        }
+        sbrec_learned_route_index_destroy_row(key);
+    }
+}
+
+static bool
+activate_vrf(const struct advertise_vrf_entry *av,
+             struct sset *old_maintained_vrfs)
+{
+    uint32_t table_id = av->table_id;
+    if (!TABLE_ID_VALID(table_id)) {
+        VLOG_WARN_RL(&rl, "Unable to sync routes for datapath "UUID_FMT": "
+                     "invalid table id: %"PRIu32,
+                     UUID_ARGS(&av->datapath->db->header_.uuid), table_id);
+        return false;
+    }
+
+    if (av->maintain_vrf) {
+        if (!sset_contains(old_maintained_vrfs, av->vrf_name)) {
+            int error = re_nl_create_vrf(av->vrf_name, table_id);
+            if (error && error != EEXIST) {
+                VLOG_WARN_RL(&rl,
+                             "Unable to create VRF %s for datapath "
+                             UUID_FMT": %s.", av->vrf_name,
+                             UUID_ARGS(&av->datapath->db->header_.uuid),
+                             ovs_strerror(error));
+                SET_ROUTE_EXCHANGE_NL_STATUS(error);
+                return false;
+            }
+        }
+        sset_add(&_maintained_vrfs, av->vrf_name);
+    } else {
+        /* A previous maintain-vrf flag was removed. We should therefore
+         * also not delete it even if we created it previously. */
+        sset_find_and_delete(&_maintained_vrfs, av->vrf_name);
+        sset_find_and_delete(old_maintained_vrfs, av->vrf_name);
+    }
+    return true;
+}
+
 void
 route_exchange_run(struct route_exchange_state *state,
                    const struct route_exchange_ctx_in *r_ctx_in,
@@ -638,38 +706,17 @@ route_exchange_run(struct route_exchange_state *state,
     int error;
 
     CLEAR_ROUTE_EXCHANGE_NL_STATUS();
+    withdraw_implicit_routes(r_ctx_in, r_ctx_out);
     const struct advertise_datapath_entry *ad;
     HMAP_FOR_EACH (ad, node, r_ctx_in->announce_routes) {
-        uint32_t table_id = route_get_table_id(ad->db);
-        if (!TABLE_ID_VALID(table_id)) {
-            VLOG_WARN_RL(&rl, "Unable to sync routes for datapath "UUID_FMT": "
-                         "invalid table id: %"PRIu32,
-                         UUID_ARGS(&ad->db->header_.uuid), table_id);
-            continue;
-        }
-
-        if (ad->maintain_vrf) {
-            if (!sset_contains(&old_maintained_vrfs, ad->vrf_name)) {
-                error = re_nl_create_vrf(ad->vrf_name, table_id);
-                if (error && error != EEXIST) {
-                    VLOG_WARN_RL(&rl,
-                                 "Unable to create VRF %s for datapath "
-                                 UUID_FMT": %s.", ad->vrf_name,
-                                 UUID_ARGS(&ad->db->header_.uuid),
-                                 ovs_strerror(error));
-                    SET_ROUTE_EXCHANGE_NL_STATUS(error);
-                    continue;
-                }
+        struct advertise_vrf_entry *av;
+        HMAP_FOR_EACH (av, node, &ad->vrfs) {
+            av->active = activate_vrf(av, &old_maintained_vrfs);
+            if (!av->active) {
+                continue;
             }
-            sset_add(&_maintained_vrfs, ad->vrf_name);
-        } else {
-            /* A previous maintain-vrf flag was removed. We should therefore
-             * also not delete it even if we created it previously. */
-            sset_find_and_delete(&_maintained_vrfs, ad->vrf_name);
-            sset_find_and_delete(&old_maintained_vrfs, ad->vrf_name);
+            advertised_routes_add(&advertised_routes, av);
         }
-
-        advertised_routes_add(&advertised_routes, ad, table_id);
     }
 
     struct advertised_routes_entry *arte;
@@ -680,14 +727,14 @@ route_exchange_run(struct route_exchange_state *state,
                                                              arte->table_id);
         struct vector route_tables =
             VECTOR_EMPTY_INITIALIZER(const struct hmap *);
-        advertised_routes_tables(&arte->datapaths, &route_tables);
+        advertised_routes_tables(&arte->vrfs, &route_tables);
 
         error = re_nl_sync_routes(arte->table_id, &route_tables,
                                   &rt->learned_routes);
         SET_ROUTE_EXCHANGE_NL_STATUS(error);
         vector_destroy(&route_tables);
 
-        route_table_resolve_and_sync(rt, &arte->datapaths, r_ctx_in,
+        route_table_resolve_and_sync(rt, &arte->vrfs, r_ctx_in,
                                      r_ctx_out);
         vector_push(r_ctx_out->route_table_watches, &arte->table_id);
     }

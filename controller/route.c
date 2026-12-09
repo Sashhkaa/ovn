@@ -34,6 +34,7 @@
 #include "ha-chassis.h"
 #include "local_data.h"
 #include "route.h"
+#include "route-exchange.h"
 
 #include "route-table.h"
 
@@ -153,7 +154,7 @@ build_lb_route_gates(struct hmap *gates,
     SBREC_ADVERTISED_ROUTE_TABLE_FOR_EACH (route, ar_table) {
         struct advertise_datapath_entry *ad =
             advertise_datapath_find(announce_routes, route->datapath);
-        if (!ad) {
+        if (!ad || ad->db->n_dynamic_routing_vrfs) {
             continue;
         }
         if (!route_is_distributed_lb(route)) {
@@ -540,7 +541,7 @@ find_veth_peer_for_redirect_port(struct shash *local_bindings,
 }
 
 /* Determines which local interface, if any, route learning for local_peer
- * should be scoped to, and records it in ad->bound_ports (keyed by the
+ * should be scoped to, and records it in av->bound_ports (keyed by the
  * peer logical port).  The value is:
  *  - the resolved interface name, if learning must be filtered to a
  *    specific interface (an explicit dynamic-routing-port-name, or a veth
@@ -556,7 +557,7 @@ find_veth_peer_for_redirect_port(struct shash *local_bindings,
 static bool
 route_add_bound_port(struct route_ctx_in *r_ctx_in,
                      struct route_ctx_out *r_ctx_out,
-                     struct advertise_datapath_entry *ad,
+                     struct advertise_vrf_entry *av,
                      const struct sbrec_port_binding *repb,
                      const struct sbrec_port_binding *local_peer,
                      const char *port_name,
@@ -571,7 +572,7 @@ route_add_bound_port(struct route_ctx_in *r_ctx_in,
             port_mapping, r_ctx_in->local_bindings,
             r_ctx_in->chassis, port_name);
         if (ifname) {
-            smap_add(&ad->bound_ports, local_peer->logical_port, ifname);
+            smap_add(&av->bound_ports, local_peer->logical_port, ifname);
         }
         sset_add(r_ctx_out->filtered_ports, port_name);
         return true;
@@ -598,53 +599,204 @@ route_add_bound_port(struct route_ctx_in *r_ctx_in,
      * Otherwise peer_iface is NULL and we learn routes from all
      * interfaces on this LRP.  Either way bound_ports takes ownership of
      * peer_iface. */
-    smap_add_nocopy(&ad->bound_ports, xstrdup(local_peer->logical_port),
+    smap_add_nocopy(&av->bound_ports, xstrdup(local_peer->logical_port),
                     peer_iface);
     return peer_iface != NULL;
 }
 
 static void
-advertise_datapath_cleanup(struct advertise_datapath_entry *ad)
+advertise_vrf_cleanup(struct advertise_vrf_entry *av)
 {
     struct advertise_route_entry *ar;
-    HMAP_FOR_EACH_SAFE (ar, node, &ad->routes) {
-        hmap_remove(&ad->routes, &ar->node);
+    HMAP_FOR_EACH_POP (ar, node, &av->routes) {
         free(ar);
     }
-    hmap_destroy(&ad->routes);
-    smap_destroy(&ad->bound_ports);
-    free(ad);
+    hmap_destroy(&av->routes);
+    smap_destroy(&av->bound_ports);
+    free(av);
 }
 
 static struct advertise_datapath_entry *
-advertised_datapath_alloc(const struct sbrec_datapath_binding *datapath)
+advertise_datapath_alloc(const struct sbrec_datapath_binding *dp)
 {
     struct advertise_datapath_entry *ad = xmalloc(sizeof *ad);
+
     *ad = (struct advertise_datapath_entry) {
-        .db = datapath,
-        .routes = HMAP_INITIALIZER(&ad->routes),
-        .bound_ports = SMAP_INITIALIZER(&ad->bound_ports),
+        .db = dp,
+        .vrfs = HMAP_INITIALIZER(&ad->vrfs),
+    };
+
+    return ad;
+}
+
+static struct advertise_vrf_entry *
+advertise_vrf_alloc(const struct advertise_datapath_entry *ad,
+                    const struct sbrec_dynamic_routing_vrf *vrf)
+{
+    const struct sbrec_datapath_binding *datapath = ad->db;
+    struct advertise_vrf_entry *av = xmalloc(sizeof *av);
+    *av = (struct advertise_vrf_entry) {
+        .datapath = ad,
+        .vrf = vrf,
+        .routes = HMAP_INITIALIZER(&av->routes),
+        .bound_ports = SMAP_INITIALIZER(&av->bound_ports),
     };
 
     static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 10);
 
     const char *nh4 =
         smap_get(&datapath->external_ids, "dynamic-routing-v4-prefix-nexthop");
-    if (nh4 && !ip46_parse(nh4, &ad->ipv4_nexthop)) {
-        memset(&ad->ipv4_nexthop, 0, sizeof ad->ipv4_nexthop);
+    if (nh4 && !ip46_parse(nh4, &av->ipv4_nexthop)) {
+        memset(&av->ipv4_nexthop, 0, sizeof av->ipv4_nexthop);
         VLOG_WARN_RL(&rl, "Couldn't parse IPv4 prefix nexthop %s, "
                      "routes will be installed as blackhole.", nh4);
     }
 
     const char *nh6 =
         smap_get(&datapath->external_ids, "dynamic-routing-v6-prefix-nexthop");
-    if (nh6 && !ipv6_parse(nh6, &ad->ipv6_nexthop)) {
-        memset(&ad->ipv6_nexthop, 0, sizeof ad->ipv6_nexthop);
+    if (nh6 && !ipv6_parse(nh6, &av->ipv6_nexthop)) {
+        memset(&av->ipv6_nexthop, 0, sizeof av->ipv6_nexthop);
         VLOG_WARN_RL(&rl, "Couldn't parse IPv6 prefix nexthop %s, "
                      "routes will be installed as blackhole.", nh6);
     }
 
-    return ad;
+    return av;
+}
+
+static uint32_t
+route_get_table_id(const struct sbrec_datapath_binding *dp)
+{
+    int64_t vrf_id = ovn_smap_get_llong(&dp->external_ids,
+                                        "dynamic-routing-vrf-id", -1);
+    return (vrf_id >= 1 && vrf_id <= UINT32_MAX) ? vrf_id : dp->tunnel_key;
+}
+
+/* Build one exchange entry per local (datapath, VRF) pair.  The implicit
+ * router VRF uses peer ports and their existing configuration. */
+static void
+route_add_vrf(struct route_ctx_in *in, struct route_ctx_out *out,
+              struct advertise_datapath_entry *ad,
+              const struct local_datapath *ld,
+              const struct sbrec_dynamic_routing_vrf *vrf,
+              const struct smap *port_mapping)
+{
+    const struct peer_ports *peers = vector_get_array(&ld->peer_ports);
+    size_t n = vrf ? vrf->n_gateway_ports : vector_len(&ld->peer_ports);
+    struct advertise_vrf_entry *av = NULL;
+    bool has_filter = false;
+    const char *name = NULL;
+
+    for (size_t i = 0; i < n; i++) {
+        const struct sbrec_port_binding *pb =
+            vrf ? vrf->gateway_ports[i] : peers[i].local;
+        const char *port_name;
+        const struct sbrec_port_binding *repb = route_exchange_find_port(
+            in->sbrec_port_binding_by_name, in->chassis, pb, &port_name);
+        has_filter |= port_name != NULL;
+        if (!repb || pb->datapath != ld->datapath) {
+            continue;
+        }
+        if (!av) {
+            av = advertise_vrf_alloc(ad, vrf);
+        }
+        if (!vrf) {
+            av->maintain_vrf |= smap_get_bool(
+                &repb->options, "dynamic-routing-maintain-vrf", false);
+            name = smap_get(&repb->options, "dynamic-routing-vrf-name");
+        }
+        has_filter |= route_add_bound_port(in, out, av, repb, pb, port_name,
+                                           port_mapping);
+    }
+    if (!av) {
+        return;
+    }
+
+    static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 20);
+    if (vrf) {
+        if (!vrf->table_id) {
+            goto error;
+        }
+        av->table_id = vrf->table_id;
+        av->maintain_vrf = smap_get_bool(
+            &vrf->options, "dynamic-routing-maintain-vrf", false);
+        name = av->maintain_vrf ? vrf->name : NULL;
+        if (name && strlen(name) >= IFNAMSIZ) {
+            VLOG_WARN_RL(&rl, "VRF name %s is too long", name);
+            goto error;
+        }
+    } else {
+        av->table_id = route_get_table_id(ld->datapath);
+        if (name && strlen(name) >= IFNAMSIZ) {
+            VLOG_WARN_RL(&rl, "Ignoring VRF name %s, since it is too long",
+                         name);
+            name = NULL;
+        }
+    }
+    if (name) {
+        ovs_strlcpy(av->vrf_name, name, sizeof av->vrf_name);
+    } else {
+        snprintf(av->vrf_name, sizeof av->vrf_name, "ovnvrf%"PRIu32,
+                 av->table_id);
+        if (vrf && strlen(av->vrf_name) >= IFNAMSIZ) {
+            /* Leave room for all ten decimal digits of a Linux table ID. */
+            snprintf(av->vrf_name, sizeof av->vrf_name, "ovnvr%"PRIu32,
+                     av->table_id);
+        }
+    }
+
+    /* Apply interface filters independently in each VRF. */
+    if (has_filter) {
+        struct smap_node *node;
+        SMAP_FOR_EACH_SAFE (node, &av->bound_ports) {
+            if (!node->value) {
+                smap_remove_node(&av->bound_ports, node);
+            }
+        }
+    }
+    if (!vrf) {
+        tracked_datapath_add(ld->datapath, TRACKED_RESOURCE_NEW,
+                             out->tracked_re_datapaths);
+    }
+    hmap_insert(&ad->vrfs, &av->node, hash_pointer(vrf, 0));
+    return;
+
+error:
+    advertise_vrf_cleanup(av);
+}
+
+static struct advertise_vrf_entry *
+advertise_vrf_find(const struct advertise_datapath_entry *ad,
+                   const struct sbrec_dynamic_routing_vrf *vrf)
+{
+    struct advertise_vrf_entry *av;
+    HMAP_FOR_EACH_WITH_HASH (av, node, hash_pointer(vrf, 0), &ad->vrfs) {
+        if (av->vrf == vrf) {
+            return av;
+        }
+    }
+    return NULL;
+}
+
+static void
+add_advertised_route(struct advertise_vrf_entry *av,
+                     const struct in6_addr *prefix, unsigned int plen,
+                     unsigned int priority)
+{
+    const struct in6_addr *nh = IN6_IS_ADDR_V4MAPPED(prefix)
+                                ? &av->ipv4_nexthop : &av->ipv6_nexthop;
+    if (advertise_route_find(priority, prefix, plen, nh, &av->routes)) {
+        return;
+    }
+
+    struct advertise_route_entry *ar = xmalloc(sizeof *ar);
+    *ar = (struct advertise_route_entry) {
+        .addr = *prefix,
+        .plen = plen,
+        .priority = priority,
+        .nexthop = *nh,
+    };
+    hmap_insert(&av->routes, &ar->node,
+                advertise_route_hash(prefix, nh, plen));
 }
 
 void
@@ -660,74 +812,25 @@ route_run(struct route_ctx_in *r_ctx_in,
         if (vector_is_empty(&ld->peer_ports) || ld->is_switch) {
             continue;
         }
-        struct advertise_datapath_entry *ad = NULL;
-        bool lr_has_port_name_filter = false;
-
-        /* This is a LR datapath, find LRPs with route exchange options
-         * that are bound locally. */
-        const struct peer_ports *peers;
-        VECTOR_FOR_EACH_PTR (&ld->peer_ports, peers) {
-            const struct sbrec_port_binding *local_peer = peers->local;
-            const char *port_name;
-
-            const struct sbrec_port_binding *repb =
-                route_exchange_find_port(r_ctx_in->sbrec_port_binding_by_name,
-                                         r_ctx_in->chassis,
-                                         local_peer, &port_name);
-            if (port_name) {
-                lr_has_port_name_filter = true;
-            }
-            if (!repb) {
-                continue;
-            }
-
-            if (!ad) {
-                ad = advertised_datapath_alloc(ld->datapath);
-            }
-
-            ad->maintain_vrf |=
-                smap_get_bool(&repb->options,
-                              "dynamic-routing-maintain-vrf",
-                              false);
-
-            const char *vrf_name = smap_get(&repb->options,
-                                            "dynamic-routing-vrf-name");
-            if (vrf_name && strlen(vrf_name) >= IFNAMSIZ) {
-                static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 20);
-                VLOG_WARN_RL(&rl, "Ignoring vrf name %s, since it is too long."
-                             "Maximum length is %d characters", vrf_name,
-                             IFNAMSIZ);
-                vrf_name = NULL;
-            }
-            if (vrf_name) {
-                memcpy(ad->vrf_name, vrf_name, strlen(vrf_name) + 1);
-            } else {
-                snprintf(ad->vrf_name, sizeof ad->vrf_name, "ovnvrf%"PRIu32,
-                         route_get_table_id(ad->db));
-            }
-
-            lr_has_port_name_filter |= route_add_bound_port(
-                r_ctx_in, r_ctx_out, ad, repb, local_peer, port_name,
-                &port_mapping);
-        }
-
-        if (ad) {
-            /* If at least one bound port has dynamic-routing-port-name
-             * configured, ignore the ones that don't. */
-            if (lr_has_port_name_filter) {
-                struct smap_node *node;
-
-                SMAP_FOR_EACH_SAFE (node, &ad->bound_ports) {
-                    if (!node->value) {
-                        smap_remove_node(&ad->bound_ports, node);
-                    }
-                }
-            }
-
-            tracked_datapath_add(ld->datapath, TRACKED_RESOURCE_NEW,
+        const struct sbrec_datapath_binding *dp = ld->datapath;
+        struct advertise_datapath_entry *ad = advertise_datapath_alloc(dp);
+        if (!dp->n_dynamic_routing_vrfs) {
+            route_add_vrf(r_ctx_in, r_ctx_out, ad, ld, NULL, &port_mapping);
+        } else {
+            r_ctx_out->has_explicit_vrfs = true;
+            /* Delete implicit routes even if no explicit gateway is local. */
+            tracked_datapath_add(dp, TRACKED_RESOURCE_NEW,
                                  r_ctx_out->tracked_re_datapaths);
-            hmap_insert(r_ctx_out->announce_routes, &ad->node,
-                        ad->db->tunnel_key);
+            for (size_t i = 0; i < dp->n_dynamic_routing_vrfs; i++) {
+                route_add_vrf(r_ctx_in, r_ctx_out, ad, ld,
+                              dp->dynamic_routing_vrfs[i], &port_mapping);
+            }
+        }
+        if (hmap_is_empty(&ad->vrfs)) {
+            hmap_destroy(&ad->vrfs);
+            free(ad);
+        } else {
+            hmap_insert(r_ctx_out->announce_routes, &ad->node, dp->tunnel_key);
         }
     }
 
@@ -753,7 +856,7 @@ route_run(struct route_ctx_in *r_ctx_in,
         struct advertise_datapath_entry *ad =
             advertise_datapath_find(r_ctx_out->announce_routes,
                                     route->datapath);
-        if (!ad) {
+        if (!ad || ad->db->n_dynamic_routing_vrfs) {
             continue;
         }
 
@@ -860,22 +963,8 @@ route_run(struct route_ctx_in *r_ctx_in,
             continue;
         }
 
-        struct in6_addr nexthop = IN6_IS_ADDR_V4MAPPED(&prefix)
-                ? ad->ipv4_nexthop : ad->ipv6_nexthop;
-        if (advertise_route_find(priority, &prefix, plen, &nexthop,
-                                 &ad->routes)) {
-            continue;
-        }
-
-        struct advertise_route_entry *ar = xmalloc(sizeof(*ar));
-        *ar = (struct advertise_route_entry) {
-            .addr = prefix,
-            .plen = plen,
-            .priority = priority,
-            .nexthop = nexthop,
-        };
-        hmap_insert(&ad->routes, &ar->node,
-                    advertise_route_hash(&ar->addr, &ar->nexthop, plen));
+        add_advertised_route(advertise_vrf_find(ad, NULL), &prefix, plen,
+                             priority);
     }
 
     destroy_lb_route_gates(&lb_route_gates);
@@ -888,16 +977,13 @@ route_cleanup(struct hmap *announce_routes)
 {
     struct advertise_datapath_entry *ad;
     HMAP_FOR_EACH_POP (ad, node, announce_routes) {
-        advertise_datapath_cleanup(ad);
+        struct advertise_vrf_entry *av;
+        HMAP_FOR_EACH_POP (av, node, &ad->vrfs) {
+            advertise_vrf_cleanup(av);
+        }
+        hmap_destroy(&ad->vrfs);
+        free(ad);
     }
-}
-
-uint32_t
-route_get_table_id(const struct sbrec_datapath_binding *dp)
-{
-    int64_t vrf_id = ovn_smap_get_llong(&dp->external_ids,
-                                        "dynamic-routing-vrf-id", -1);
-    return (vrf_id >= 1 && vrf_id <= UINT32_MAX) ? vrf_id : dp->tunnel_key;
 }
 
 struct advertise_route_entry *

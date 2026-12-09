@@ -77,6 +77,7 @@ struct route_exchange_ctx_in {
 
     /* Contains struct advertise_datapath_entry */
     const struct hmap *announce_routes;
+    const struct hmap *tracked_datapaths;
 
     /* Contains struct nexthop_entry, the kernel nexthop objects used to
      * resolve learned routes that reference their next hop through a nexthop

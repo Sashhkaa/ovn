@@ -3396,6 +3396,9 @@ or
 
     <column name="gateway_ports">
       Ports through which the router exchanges routes with this VRF.
+      A chassis activates the VRF when it hosts at least one such gateway.
+      For a distributed gateway port this includes standby members of its
+      HA chassis group.  No advertised routes are required.
     </column>
 
     <column name="options" key="dynamic-routing-no-learning"
@@ -3452,8 +3455,11 @@ or
     </p>
 
     <column name="dynamic_routing_vrfs">
-      VRFs configured for dynamic routing on this logical router.
-      A router port can participate in more than one VRF.
+      When <ref column="options" key="dynamic-routing"/> is enabled,
+      these VRFs replace the implicit router VRF.  A router port can
+      participate in more than one VRF.  The maintenance option on each
+      VRF applies independently of the port setting.  With no explicit
+      VRFs, the router and port settings retain their usual behavior.
     </column>
 
     <column name="ports">
