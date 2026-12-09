@@ -372,6 +372,9 @@ inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     engine_add_input(&en_dynamic_routes, &en_northd,
                      dynamic_routes_northd_change_handler);
 
+    engine_add_input(&en_advertised_route_sync,
+                     &en_northd, engine_noop_handler);
+    engine_add_input(&en_advertised_route_sync, &en_sync_to_sb_vrf, NULL);
     engine_add_input(&en_advertised_route_sync, &en_routes, NULL);
     engine_add_input(&en_advertised_route_sync, &en_dynamic_routes, NULL);
     engine_add_input(&en_advertised_route_sync, &en_sb_advertised_route,

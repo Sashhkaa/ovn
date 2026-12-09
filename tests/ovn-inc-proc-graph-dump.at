@@ -230,8 +230,13 @@ digraph "Incremental-Processing-Engine" {
 	SB_ecmp_nexthop -> ecmp_nexthop [[label=""]];
 	SB_port_binding -> ecmp_nexthop [[label=""]];
 	SB_mac_binding -> ecmp_nexthop [[label="ecmp_nexthop_mac_binding_handler"]];
+	sync_to_sb_vrf [[style=filled, shape=box, fillcolor=white, label="sync_to_sb_vrf"]];
+	northd -> sync_to_sb_vrf [[label="sync_to_sb_vrf_northd_handler"]];
+	SB_dynamic_routing_vrf -> sync_to_sb_vrf [[label="engine_noop_handler"]];
 	SB_advertised_route [[style=filled, shape=box, fillcolor=white, label="SB_advertised_route"]];
 	advertised_route_sync [[style=filled, shape=box, fillcolor=white, label="advertised_route_sync"]];
+	northd -> advertised_route_sync [[label="engine_noop_handler"]];
+	sync_to_sb_vrf -> advertised_route_sync [[label=""]];
 	routes -> advertised_route_sync [[label=""]];
 	dynamic_routes -> advertised_route_sync [[label=""]];
 	SB_advertised_route -> advertised_route_sync [[label=""]];

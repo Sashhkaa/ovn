@@ -3375,7 +3375,8 @@ tcp.flags = RST;
 
     <column name="import_tables">
       Logical router route tables that receive routes learned from this VRF.
-      The empty string denotes the default route table.
+      Use <code>main</code> to select the default OVN route table.
+      Empty strings select no table.
     </column>
 
     <column name="export_tables">
@@ -5792,6 +5793,15 @@ tcp.flags = RST;
 
     <column name="ip_prefix">
       IP prefix of this route (e.g. 192.168.100.0/24).
+    </column>
+
+    <column name="vrfs">
+      Explicit VRFs selected by <code>ovn-northd</code> for this
+      advertisement.  Each contributing static route selects VRFs by
+      export port and table.  Connected subnets select VRFs by export
+      port alone.  The set includes all VRFs selected by any contributor.
+      An empty set selects no explicit VRFs.  A datapath without explicit
+      VRFs uses its implicit router VRF.
     </column>
 
     <column name="tracked_port">

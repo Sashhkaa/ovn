@@ -26665,3 +26665,66 @@ OVS_WAIT_UNTIL([test -z "$(imported_tables)"])
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Select VRFs for shared route advertisements])
+AT_KEYWORDS([dynamic-routing multi-vrf])
+ovn_start
+
+check ovn-nbctl --wait=sb lr-add r \
+    -- set Logical_Router r options:dynamic-routing=true \
+        'options:dynamic-routing-redistribute="static,connected"' \
+    -- lrp-add r gw 00:00:00:00:00:01 192.0.2.1/24 \
+    -- --route-table=red lr-route-add r 203.0.113.0/24 192.0.2.2 \
+    -- --route-table=blue lr-route-add r 203.0.113.0/24 192.0.2.2 \
+    -- lr-route-add r 203.0.113.0/24 192.0.2.2
+check_row_count Advertised_Route 2
+ar=$(fetch_column Advertised_Route _uuid ip_prefix=203.0.113.0/24)
+connected=$(fetch_column Advertised_Route _uuid ip_prefix=192.0.2.0/24)
+gw=$(ovn-nbctl get Logical_Router_Port gw _uuid)
+check ovn-nbctl --wait=sb lr-vrf-add r 101 export-port=gw \
+    export-table=red export-table=blue \
+    -- lr-vrf-add r 102 export-port=gw export-table=main
+a=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=101)
+b=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=102)
+
+# Check the same SB row throughout, including an empty recipient set.
+check_vrfs() {
+    row=$1
+    shift
+    printf '%s\n' "$@" | sed '/^$/d' | sort > expout
+    AT_CHECK([ovn-sbctl --bare --columns=vrfs list Advertised_Route "$row" > actual])
+    AT_CHECK([tr ' ' '\n' < actual | sed '/^$/d' | sort], [0], [expout])
+}
+check_vrfs "$ar" "$a" "$b"
+check_vrfs "$connected" "$a" "$b"
+
+# Red and blue both select A.  Only withdrawing the last one removes A.
+check ovn-nbctl --wait=sb --route-table=blue lr-route-del r 203.0.113.0/24
+check_vrfs "$ar" "$a" "$b"
+sr=$(fetch_column nb:Logical_Router_Static_Route _uuid route_table=red)
+check ovn-nbctl --wait=sb set Logical_Router_Static_Route "$sr" route_table=green
+check_vrfs "$ar" "$b"
+check ovn-nbctl --wait=sb set Dynamic_Routing_VRF "$b" 'export_tables=""'
+check_vrfs "$ar"
+check_vrfs "$connected" "$a" "$b"
+check ovn-nbctl --wait=sb set Dynamic_Routing_VRF "$b" export_tables=green
+check_vrfs "$ar" "$b"
+check ovn-nbctl --wait=sb set Logical_Router_Static_Route "$sr" \
+    options:dynamic-routing-advertise=false
+check_vrfs "$ar"
+check ovn-nbctl --wait=sb clear Dynamic_Routing_VRF "$b" export_ports
+check_vrfs "$connected" "$a"
+
+# A static contributor survives withdrawal of the connected subnet.
+check ovn-nbctl --wait=sb set Dynamic_Routing_VRF "$b" export_ports=$gw \
+    -- --route-table=red lr-route-add r 192.0.2.0/24 192.0.2.2 gw
+check_vrfs "$connected" "$a" "$b"
+check ovn-nbctl --wait=sb set Logical_Router r options:dynamic-routing-redistribute=static
+check_vrfs "$connected" "$a"
+check ovn-nbctl --wait=sb set Logical_Router r options:dynamic-routing-redistribute=connected
+check_vrfs "$connected" "$a" "$b"
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])

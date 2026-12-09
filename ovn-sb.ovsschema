@@ -1,7 +1,7 @@
 {
     "name": "OVN_Southbound",
-    "version": "21.15.0",
-    "cksum": "2137125151 38771",
+    "version": "21.16.0",
+    "cksum": "1570579019 39065",
     "tables": {
         "SB_Global": {
             "columns": {
@@ -700,6 +700,11 @@
                                                   "refTable": "Port_Binding",
                                                   "refType": "strong"}}},
                 "ip_prefix": {"type": "string"},
+                "vrfs": {
+                    "type": {"key": {"type": "uuid",
+                                     "refTable": "Dynamic_Routing_VRF",
+                                     "refType": "weak"},
+                             "min": 0, "max": "unlimited"}},
                 "tracked_port": {"type": {"key": {"type": "uuid",
                                                   "refTable": "Port_Binding",
                                                   "refType": "strong"},

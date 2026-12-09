@@ -43,6 +43,7 @@ struct ar_entry {
     enum route_source source;
     /* A shared route with a non-LB contributor must remain unconditional. */
     bool has_non_lb_contributor;
+    struct hmapx vrfs;
     bool distributed_lb;
     /* True when at least one contributor to this (VIP IP, backend LSP)
      * route is a backend without a health check.  If set, the controller
@@ -68,6 +69,7 @@ ar_entry_add_nocopy(struct hmap *routes, const struct ovn_datapath *od,
     route_e->tracked_port = tracked_port;
     route_e->source = source;
     route_e->has_non_lb_contributor = source != ROUTE_SOURCE_LB;
+    hmapx_init(&route_e->vrfs);
     sset_init(&route_e->health_checks);
     uint32_t hash = uuid_hash(&od->sdp->sb_dp->header_.uuid);
     hash = hash_string(op->sb->logical_port, hash);
@@ -141,6 +143,7 @@ static void
 ar_entry_free(struct ar_entry *route_e)
 {
     free(route_e->ip_prefix);
+    hmapx_destroy(&route_e->vrfs);
     sset_destroy(&route_e->health_checks);
     free(route_e);
 }
@@ -159,9 +162,21 @@ ar_entry_merge_metadata(struct ar_entry *dst, const struct ar_entry *src)
 }
 
 static void
-ar_entry_sync_external_ids(const struct sbrec_advertised_route *sb_route,
-                           const struct ar_entry *route_e)
+ar_entry_sync_metadata(const struct sbrec_advertised_route *sb_route,
+                       const struct ar_entry *route_e)
 {
+    if (sb_route->n_vrfs || !hmapx_is_empty(&route_e->vrfs)) {
+        struct sbrec_dynamic_routing_vrf **vrfs =
+            xmalloc(hmapx_count(&route_e->vrfs) * sizeof *vrfs);
+        size_t n = 0;
+        struct hmapx_node *node;
+        HMAPX_FOR_EACH (node, &route_e->vrfs) {
+            vrfs[n++] = node->data;
+        }
+        sbrec_advertised_route_set_vrfs(sb_route, vrfs, n);
+        free(vrfs);
+    }
+
     struct smap ids;
     smap_clone(&ids, &sb_route->external_ids);
 
@@ -205,6 +220,7 @@ static void
 advertised_route_table_sync(
     struct ovsdb_idl_txn *ovnsb_txn,
     const struct sbrec_advertised_route_table *sbrec_advertised_route_table,
+    const struct hmapx *vrf_routers,
     const struct hmap *routes,
     const struct hmap *dynamic_routes);
 
@@ -228,12 +244,14 @@ en_advertised_route_sync_run(const struct engine_context *eng_ctx,
         = engine_get_input_data("routes", node);
     struct dynamic_routes_data *dynamic_routes_data
         = engine_get_input_data("dynamic_routes", node);
+    const struct northd_data *nd = engine_get_input_data("northd", node);
 
     const struct sbrec_advertised_route_table *sbrec_advertised_route_table =
         EN_OVSDB_GET(engine_get_input("SB_advertised_route", node));
 
     advertised_route_table_sync(eng_ctx->ovnsb_idl_txn,
                                 sbrec_advertised_route_table,
+                                &nd->vrf_routers,
                                 &routes_data->parsed_routes,
                                 &dynamic_routes_data->routes);
     return EN_UPDATED;
@@ -1136,14 +1154,125 @@ should_advertise_route(const struct ovn_datapath *advertising_od,
     }
 }
 
+/* Index each export table and port separately to avoid storing every
+ * combination of a VRF's tables and ports. */
+struct vrf_table_export {
+    struct hmap_node node;
+    struct sbrec_dynamic_routing_vrf *vrf;
+    const struct sbrec_datapath_binding *dp;
+    const char *table;
+};
+
+struct vrf_port_export {
+    struct hmap_node node;
+    struct sbrec_dynamic_routing_vrf *vrf;
+    const struct sbrec_port_binding *port;
+};
+
+static void
+build_vrf_export_indexes(const struct hmapx *vrf_routers,
+                         struct hmap *by_table, struct hmap *by_port)
+{
+    hmap_init(by_table);
+    hmap_init(by_port);
+
+    struct hmapx_node *n;
+    HMAPX_FOR_EACH (n, vrf_routers) {
+        const struct ovn_datapath *od = n->data;
+        if (!od->dynamic_routing) {
+            continue;
+        }
+        const struct sbrec_datapath_binding *dp = od->sdp->sb_dp;
+        for (size_t i = 0; i < dp->n_dynamic_routing_vrfs; i++) {
+            struct sbrec_dynamic_routing_vrf *vrf =
+                dp->dynamic_routing_vrfs[i];
+            for (size_t j = 0; j < vrf->n_export_tables; j++) {
+                const char *table = vrf->export_tables[j];
+                if (!*table) {
+                    continue;
+                }
+                if (!strcmp(table, VRF_DEFAULT_ROUTE_TABLE)) {
+                    table = "";
+                }
+                struct vrf_table_export *e = xmalloc(sizeof *e);
+                e->vrf = vrf;
+                e->dp = dp;
+                e->table = table;
+                hmap_insert(by_table, &e->node,
+                            hash_string(table, dp->tunnel_key));
+            }
+            for (size_t j = 0; j < vrf->n_export_ports; j++) {
+                struct vrf_port_export *e = xmalloc(sizeof *e);
+                e->vrf = vrf;
+                e->port = vrf->export_ports[j];
+                hmap_insert(by_port, &e->node, hash_pointer(e->port, 0));
+            }
+        }
+    }
+}
+
+static void
+destroy_vrf_export_indexes(struct hmap *by_table, struct hmap *by_port)
+{
+    struct vrf_table_export *te;
+    HMAP_FOR_EACH_POP (te, node, by_table) {
+        free(te);
+    }
+    hmap_destroy(by_table);
+
+    struct vrf_port_export *pe;
+    HMAP_FOR_EACH_POP (pe, node, by_port) {
+        free(pe);
+    }
+    hmap_destroy(by_port);
+}
+
+static void
+add_connected_export_vrfs(struct ar_entry *entry,
+                          const struct sbrec_port_binding *port,
+                          const struct hmap *by_port)
+{
+    struct vrf_port_export *e;
+    HMAP_FOR_EACH_WITH_HASH (e, node, hash_pointer(port, 0), by_port) {
+        if (e->port == port) {
+            hmapx_add(&entry->vrfs, e->vrf);
+        }
+    }
+}
+
+static void
+add_static_export_vrfs(struct ar_entry *entry,
+                       const struct parsed_route *route,
+                       const struct hmap *by_table)
+{
+    const struct nbrec_logical_router_static_route *sr =
+        CONTAINER_OF(route->source_hint,
+                     struct nbrec_logical_router_static_route, header_);
+    const struct sbrec_datapath_binding *dp = route->od->sdp->sb_dp;
+    uint32_t hash = hash_string(sr->route_table, dp->tunnel_key);
+    union ovsdb_atom key = { .uuid = route->out_port->sb->header_.uuid };
+    struct vrf_table_export *e;
+    HMAP_FOR_EACH_WITH_HASH (e, node, hash, by_table) {
+        if (e->dp == dp && !strcmp(e->table, sr->route_table) &&
+            ovsdb_datum_find_key(sbrec_dynamic_routing_vrf_get_export_ports(
+                e->vrf, OVSDB_TYPE_UUID), &key, OVSDB_TYPE_UUID, NULL)) {
+            hmapx_add(&entry->vrfs, e->vrf);
+        }
+    }
+}
+
 static void
 advertised_route_table_sync(
     struct ovsdb_idl_txn *ovnsb_txn,
     const struct sbrec_advertised_route_table *sbrec_advertised_route_table,
+    const struct hmapx *vrf_routers,
     const struct hmap *routes,
     const struct hmap *dynamic_routes)
 {
     struct hmap sync_routes = HMAP_INITIALIZER(&sync_routes);
+
+    struct hmap vrfs_by_table, vrfs_by_port;
+    build_vrf_export_indexes(vrf_routers, &vrfs_by_table, &vrfs_by_port);
 
     /* First build the set of non-dynamic routes that need sync-ing. */
     const struct parsed_route *route;
@@ -1168,17 +1297,28 @@ advertised_route_table_sync(
         const struct sbrec_port_binding *tracked_port =
             route->tracked_port ? route->tracked_port->sb : NULL;
         char *ip_prefix = normalize_v46_prefix(&route->prefix, route->plen);
-        if (ar_entry_find(&sync_routes, route->od->sdp->sb_dp,
-                          route->out_port->sb, ip_prefix,
-                          tracked_port)) {
+        struct ar_entry *entry = ar_entry_find(
+            &sync_routes, route->od->sdp->sb_dp, route->out_port->sb,
+            ip_prefix, tracked_port);
+        if (entry) {
             free(ip_prefix);
+        } else {
+            entry = ar_entry_add_nocopy(&sync_routes, route->od,
+                                        route->out_port, ip_prefix,
+                                        route->tracked_port, route->source);
+        }
+
+        if (!route->od->sdp->sb_dp->n_dynamic_routing_vrfs) {
             continue;
         }
-        ar_entry_add_nocopy(&sync_routes, route->od, route->out_port,
-                            ip_prefix,
-                            route->tracked_port,
-                            route->source);
+        if (route->source == ROUTE_SOURCE_STATIC) {
+            add_static_export_vrfs(entry, route, &vrfs_by_table);
+        } else if (route->source == ROUTE_SOURCE_CONNECTED) {
+            add_connected_export_vrfs(entry, route->out_port->sb,
+                                      &vrfs_by_port);
+        }
     }
+    destroy_vrf_export_indexes(&vrfs_by_table, &vrfs_by_port);
 
     /* Then add the set of dynamic routes that need sync-ing. */
     struct ar_entry *route_e;
@@ -1211,7 +1351,7 @@ advertised_route_table_sync(
             sbrec_advertised_route_delete(sb_route);
             continue;
         }
-        ar_entry_sync_external_ids(sb_route, route_e);
+        ar_entry_sync_metadata(sb_route, route_e);
         hmap_remove(&sync_routes, &route_e->hmap_node);
         ar_entry_free(route_e);
     }
@@ -1226,7 +1366,7 @@ advertised_route_table_sync(
             sbrec_advertised_route_set_tracked_port(sr,
                                                     route_e->tracked_port->sb);
         }
-        ar_entry_sync_external_ids(sr, route_e);
+        ar_entry_sync_metadata(sr, route_e);
         ar_entry_free(route_e);
     }
 

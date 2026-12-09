@@ -3384,16 +3384,24 @@ or
       Logical router route tables that receive routes learned from this VRF.
       An empty set imports no routes.  The controller still records learned
       routes in the Southbound database unless learning is disabled.
-      The empty string denotes the default route table.
+      Use <code>main</code> to select the default OVN route table.
+      Empty strings select no table.
     </column>
 
     <column name="export_tables">
-      Logical router route tables eligible for export to this VRF.
-      The empty string denotes the default route table.
+      Export static routes from these logical router tables to this VRF.
+      The output port must belong to <ref column="export_ports"/> and
+      redistribution of static routes must be enabled for that port.
+      An empty set exports no static routes.
+      Use <code>main</code> to select the default OVN route table.
+      Empty strings select no table.
     </column>
 
     <column name="export_ports">
       Ports whose route advertisements are eligible for export to this VRF.
+      When connected redistribution is enabled for a listed port, its
+      connected subnets are exported regardless
+      of <ref column="export_tables"/>.
     </column>
 
     <column name="gateway_ports">

@@ -445,7 +445,9 @@ m4_define([RTPROT_OVN], [84])
 # Will dump all v4 routes in the mentioned vrf. Trailing spaces will be removed
 # and "proto 84" is converted to "proto ovn" for compatibility.
 m4_define([OVN_ROUTE_EQUAL],
-  [OVS_WAIT_UNTIL_EQUAL([ip route list vrf $1 | sed -e 's|[[[[:space:]]]]*$||g' -e 's|proto 84|proto ovn|'], [$2])
+  [m4_if([$2], [],
+    [OVS_WAIT_UNTIL([routes=$(ip route list vrf $1) && test -z "$routes"])],
+    [OVS_WAIT_UNTIL_EQUAL([ip route list vrf $1 | sed -e 's|[[[[:space:]]]]*$||g' -e 's|proto 84|proto ovn|'], [$2])])
 ])
 
 # OVN_ROUTE_V6_EQUAL([vrf], [string to compare])

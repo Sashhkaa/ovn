@@ -5961,7 +5961,9 @@ route_sb_advertised_route_data_handler(
         }
 
         if (sbrec_advertised_route_is_updated(
-                sbrec_route, SBREC_ADVERTISED_ROUTE_COL_EXTERNAL_IDS)) {
+                sbrec_route, SBREC_ADVERTISED_ROUTE_COL_EXTERNAL_IDS) ||
+            sbrec_advertised_route_is_updated(
+                sbrec_route, SBREC_ADVERTISED_ROUTE_COL_VRFS)) {
             return EN_UNHANDLED;
         }
 

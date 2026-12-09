@@ -856,7 +856,7 @@ route_run(struct route_ctx_in *r_ctx_in,
         struct advertise_datapath_entry *ad =
             advertise_datapath_find(r_ctx_out->announce_routes,
                                     route->datapath);
-        if (!ad || ad->db->n_dynamic_routing_vrfs) {
+        if (!ad || (ad->db->n_dynamic_routing_vrfs && !route->n_vrfs)) {
             continue;
         }
 
@@ -963,8 +963,18 @@ route_run(struct route_ctx_in *r_ctx_in,
             continue;
         }
 
-        add_advertised_route(advertise_vrf_find(ad, NULL), &prefix, plen,
-                             priority);
+        if (!ad->db->n_dynamic_routing_vrfs) {
+            add_advertised_route(advertise_vrf_find(ad, NULL),
+                                 &prefix, plen, priority);
+            continue;
+        }
+        for (size_t i = 0; i < route->n_vrfs; i++) {
+            struct advertise_vrf_entry *av =
+                advertise_vrf_find(ad, route->vrfs[i]);
+            if (av) {
+                add_advertised_route(av, &prefix, plen, priority);
+            }
+        }
     }
 
     destroy_lb_route_gates(&lb_route_gates);
