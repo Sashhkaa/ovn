@@ -1,7 +1,7 @@
 {
     "name": "OVN_Southbound",
-    "version": "21.14.0",
-    "cksum": "3558755588 38575",
+    "version": "21.15.0",
+    "cksum": "2137125151 38771",
     "tables": {
         "SB_Global": {
             "columns": {
@@ -719,12 +719,16 @@
                 "logical_port": {"type": {"key": {"type": "uuid",
                                                   "refTable": "Port_Binding",
                                                   "refType": "strong"}}},
+                "vrf": {"type": {"key": {"type": "uuid",
+                                         "refTable": "Dynamic_Routing_VRF"},
+                                 "min": 0, "max": 1}},
                 "ip_prefix": {"type": "string"},
                 "nexthop": {"type": "string"},
                 "external_ids": {
                     "type": {"key": "string", "value": "string",
                              "min": 0, "max": "unlimited"}}},
-            "indexes": [["datapath", "logical_port", "ip_prefix", "nexthop"]],
+            "indexes": [["datapath", "logical_port",
+                         "ip_prefix", "nexthop", "vrf"]],
             "isRoot": true},
        "ACL_ID": {
            "columns": {

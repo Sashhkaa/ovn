@@ -5873,6 +5873,15 @@ tcp.flags = RST;
       This is the <ref table="Port_Binding"/> that the route was learned on.
     </column>
 
+    <column name="vrf">
+      The VRF from which the controller learned this route.  An empty
+      reference identifies the implicit router VRF and selects the default
+      route table.  For an explicit VRF, <code>ovn-northd</code> installs
+      the route in each table in <ref table="Dynamic_Routing_VRF"
+      column="import_tables"/>.  Changing that set does not require the
+      controller to learn the route again.
+    </column>
+
     <column name="ip_prefix">
       IP prefix of this route (e.g. 192.168.100.0/24).
     </column>

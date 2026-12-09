@@ -132,7 +132,8 @@ static const char *rbac_bfd_update[] =
 static const char *rbac_learned_route_auth[] =
     {""};
 static const char *rbac_learned_route_update[] =
-    {"datapath", "logical_port", "ip_prefix", "nexthop", "external_ids"};
+    {"datapath", "logical_port", "ip_prefix", "nexthop",
+     "vrf", "external_ids"};
 
 static struct rbac_perm_cfg {
     const char *table;

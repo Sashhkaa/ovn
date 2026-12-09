@@ -31,7 +31,7 @@ routes_table_sync(
     const struct sbrec_learned_route_table *sbrec_learned_route_table,
     const struct hmap *lr_ports,
     const struct ovn_datapaths *lr_datapaths,
-    struct hmap *parsed_routes_out);
+    struct simap *tables, struct hmap *parsed_routes_out);
 
 enum engine_input_handler_result
 learned_route_sync_northd_change_handler(
@@ -131,46 +131,46 @@ en_learned_route_sync_run(const struct engine_context *eng_ctx OVS_UNUSED,
         EN_OVSDB_GET(engine_get_input("SB_learned_route", node));
     struct northd_data *northd_data = engine_get_input_data("northd", node);
 
+    struct routes_data *routes = engine_get_input_data("routes", node);
     routes_table_sync(sbrec_learned_route_table,
                       &northd_data->lr_ports,
                       &northd_data->lr_datapaths,
-                      &routes_sync_data->parsed_routes);
+                      &routes->route_tables, &routes_sync_data->parsed_routes);
 
     return EN_UPDATED;
 }
 
 
-static struct parsed_route *
+static bool
 parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
                              const struct hmap *lr_datapaths,
-                             const struct sbrec_learned_route *route)
+                             const struct sbrec_learned_route *route,
+                             struct simap *tables, struct hmapx *created)
 {
     const struct ovn_datapath *od = ovn_datapath_from_sbrec_(
         lr_datapaths, route->datapath);
 
     if (!od || ovn_datapath_is_stale(od)) {
-        return NULL;
+        return false;
     }
 
     /* Verify that the next hop is an IP address with an all-ones mask. */
-    struct in6_addr *nexthop = xmalloc(sizeof *nexthop);
+    struct in6_addr nexthop;
     unsigned int plen;
-    if (!ip46_parse_cidr(route->nexthop, nexthop, &plen)) {
+    if (!ip46_parse_cidr(route->nexthop, &nexthop, &plen)) {
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
         VLOG_WARN_RL(&rl, "bad 'nexthop' %s in learned route "
                      UUID_FMT, route->nexthop,
                      UUID_ARGS(&route->header_.uuid));
-        free(nexthop);
-        return NULL;
+        return false;
     }
-    if ((IN6_IS_ADDR_V4MAPPED(nexthop) && plen != 32) ||
-        (!IN6_IS_ADDR_V4MAPPED(nexthop) && plen != 128)) {
+    if ((IN6_IS_ADDR_V4MAPPED(&nexthop) && plen != 32) ||
+        (!IN6_IS_ADDR_V4MAPPED(&nexthop) && plen != 128)) {
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
         VLOG_WARN_RL(&rl, "bad next hop mask %s in learned route "
                      UUID_FMT, route->nexthop,
                      UUID_ARGS(&route->header_.uuid));
-        free(nexthop);
-        return NULL;
+        return false;
     }
 
     /* Parse ip_prefix */
@@ -180,8 +180,7 @@ parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
         VLOG_WARN_RL(&rl, "bad 'ip_prefix' %s in learned route "
                      UUID_FMT, route->ip_prefix,
                      UUID_ARGS(&route->header_.uuid));
-        free(nexthop);
-        return NULL;
+        return false;
     }
 
     /* Verify that ip_prefix and nexthop are on the same network. */
@@ -189,15 +188,14 @@ parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
     struct ovn_port *out_port = NULL;
     if (!find_route_outport(od, route->logical_port->logical_port,
                             "static route", route->ip_prefix, route->nexthop,
-                            IN6_IS_ADDR_V4MAPPED(nexthop),
+                            IN6_IS_ADDR_V4MAPPED(&nexthop),
                             true,
                             &out_port, &lrp_addr_s)) {
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
         VLOG_WARN_RL(&rl, "could not find output port %s for learned route "
                      UUID_FMT, route->logical_port->logical_port,
                      UUID_ARGS(&route->header_.uuid));
-        free(nexthop);
-        return NULL;
+        return false;
     }
 
     struct sset ecmp_selection_fields =
@@ -212,13 +210,61 @@ parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
                      fields_s, od->nbr->name);
     }
 
-    struct parsed_route *pr =
-        parsed_route_add(od, nexthop, &prefix, plen, false, lrp_addr_s,
-                         out_port, 0, false, false, false,
-                         &ecmp_selection_fields, ROUTE_SOURCE_LEARNED, true,
-                         &route->header_, NULL, parsed_routes_out);
+    /* One SB row can feed several OVN tables.  Each parsed route owns
+     * its nexthop and retains the same source hint for incremental removal. */
+    const struct sbrec_dynamic_routing_vrf *vrf = route->vrf;
+    size_t n = vrf ? vrf->n_import_tables : 1;
+    for (size_t i = 0; i < n; i++) {
+        const char *name = vrf ? vrf->import_tables[i]
+                               : VRF_DEFAULT_ROUTE_TABLE;
+        if (!*name) {
+            continue;
+        }
+        uint32_t id = 0;
+        if (strcmp(name, VRF_DEFAULT_ROUTE_TABLE)) {
+            id = get_route_table_id(tables, name);
+            if (!id) {
+                /* A named table must have a nonzero ID. */
+                continue;
+            }
+        }
+        struct parsed_route *pr = parsed_route_add(
+            od, xmemdup(&nexthop, sizeof nexthop), &prefix, plen, false,
+            lrp_addr_s, out_port, id, false, false, false,
+            &ecmp_selection_fields, ROUTE_SOURCE_LEARNED, true,
+            &route->header_, NULL, parsed_routes_out);
+        if (created) {
+            hmapx_add(created, pr);
+        }
+    }
     sset_destroy(&ecmp_selection_fields);
-    return pr;
+    return true;
+}
+
+/* Learned_Route holds a strong reference so removing a VRF cannot turn
+ * its routes into implicit routes or collide with another row's index. */
+static bool
+valid_route_vrf(const struct sbrec_learned_route *route)
+{
+    const struct sbrec_datapath_binding *dp = route->datapath;
+    const struct sbrec_dynamic_routing_vrf *vrf = route->vrf;
+    if (!vrf) {
+        return !dp->n_dynamic_routing_vrfs;
+    }
+    if (smap_get_bool(&vrf->options, "dynamic-routing-no-learning", false)) {
+        return false;
+    }
+    for (size_t i = 0; i < dp->n_dynamic_routing_vrfs; i++) {
+        if (dp->dynamic_routing_vrfs[i] == vrf) {
+            for (size_t j = 0; j < vrf->n_gateway_ports; j++) {
+                if (vrf->gateway_ports[j] == route->logical_port) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
 }
 
 static void
@@ -226,20 +272,21 @@ routes_table_sync(
     const struct sbrec_learned_route_table *sbrec_learned_route_table,
     const struct hmap *lr_ports,
     const struct ovn_datapaths *lr_datapaths,
-    struct hmap *parsed_routes_out)
+    struct simap *tables, struct hmap *parsed_routes_out)
 {
     const struct sbrec_learned_route *sb_route;
     SBREC_LEARNED_ROUTE_TABLE_FOR_EACH_SAFE (sb_route,
                                              sbrec_learned_route_table) {
         struct ovn_port *op =
             ovn_port_find(lr_ports, sb_route->logical_port->logical_port);
-        if (!ovn_port_must_learn_route(op, sb_route)) {
+        if (!ovn_port_must_learn_route(op, sb_route) ||
+            !valid_route_vrf(sb_route)) {
             sbrec_learned_route_delete(sb_route);
             continue;
         }
         parse_route_from_sbrec_route(parsed_routes_out,
                                      &lr_datapaths->datapaths,
-                                     sb_route);
+                                     sb_route, tables, NULL);
 
     }
 }
@@ -273,23 +320,23 @@ learned_route_sync_sb_learned_route_change_handler(
         }
 
         if (sbrec_learned_route_is_new(changed_route)) {
-            struct parsed_route *route = parse_route_from_sbrec_route(
-                &data->parsed_routes, &northd_data->lr_datapaths.datapaths,
-                changed_route);
-            if (route) {
-                hmapx_add(&data->trk_data.trk_created_parsed_route, route);
+            struct routes_data *routes = engine_get_input_data("routes", node);
+            if (valid_route_vrf(changed_route) &&
+                parse_route_from_sbrec_route(
+                    &data->parsed_routes, &northd_data->lr_datapaths.datapaths,
+                    changed_route, &routes->route_tables,
+                    &data->trk_data.trk_created_parsed_route)) {
                 continue;
             }
         }
 
         if (sbrec_learned_route_is_deleted(changed_route)) {
-            struct parsed_route *route = find_learned_route(
-                changed_route, &data->parsed_routes);
-            if (!route) {
-                goto fail;
+            struct parsed_route *route;
+            while ((route = find_learned_route(changed_route,
+                                               &data->parsed_routes))) {
+                hmap_remove(&data->parsed_routes, &route->key_node);
+                hmapx_add(&data->trk_data.trk_deleted_parsed_route, route);
             }
-            hmap_remove(&data->parsed_routes, &route->key_node);
-            hmapx_add(&data->trk_data.trk_deleted_parsed_route, route);
             continue;
         }
 
@@ -308,4 +355,31 @@ learned_route_sync_sb_learned_route_change_handler(
 fail:
     routes_sync_clear_tracked(data);
     return EN_UNHANDLED;
+}
+
+enum engine_input_handler_result
+learned_route_sync_routes_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data OVS_UNUSED)
+{
+    /* A full routes run rebuilds the shared route table ID map. */
+    struct routes_data *routes = engine_get_input_data("routes", node);
+    return routes->tracked ? EN_HANDLED_UNCHANGED : EN_UNHANDLED;
+}
+
+enum engine_input_handler_result
+learned_route_sync_datapath_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data OVS_UNUSED)
+{
+    const struct sbrec_datapath_binding_table *table =
+        EN_OVSDB_GET(engine_get_input("SB_datapath_binding", node));
+    const struct sbrec_datapath_binding *dp;
+    SBREC_DATAPATH_BINDING_TABLE_FOR_EACH_TRACKED (dp, table) {
+        if (sbrec_datapath_binding_is_updated(
+                dp, SBREC_DATAPATH_BINDING_COL_DYNAMIC_ROUTING_VRFS)) {
+            return EN_UNHANDLED;
+        }
+    }
+    return EN_HANDLED_UNCHANGED;
 }

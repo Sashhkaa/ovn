@@ -388,6 +388,11 @@ inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     engine_add_input(&en_advertised_mac_binding_sync, &en_lr_nat,
                      engine_noop_handler);
 
+    engine_add_input(&en_learned_route_sync, &en_routes,
+                     learned_route_sync_routes_handler);
+    engine_add_input(&en_learned_route_sync, &en_sb_dynamic_routing_vrf, NULL);
+    engine_add_input(&en_learned_route_sync, &en_sb_datapath_binding,
+                     learned_route_sync_datapath_handler);
     engine_add_input(&en_learned_route_sync, &en_sb_learned_route,
                      learned_route_sync_sb_learned_route_change_handler);
     engine_add_input(&en_learned_route_sync, &en_northd,

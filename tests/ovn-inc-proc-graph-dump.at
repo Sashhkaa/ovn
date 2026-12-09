@@ -166,6 +166,9 @@ digraph "Incremental-Processing-Engine" {
 	northd -> bfd_sync [[label="bfd_sync_northd_change_handler"]];
 	SB_learned_route [[style=filled, shape=box, fillcolor=white, label="SB_learned_route"]];
 	learned_route_sync [[style=filled, shape=box, fillcolor=white, label="learned_route_sync"]];
+	routes -> learned_route_sync [[label="learned_route_sync_routes_handler"]];
+	SB_dynamic_routing_vrf -> learned_route_sync [[label=""]];
+	SB_datapath_binding -> learned_route_sync [[label="learned_route_sync_datapath_handler"]];
 	SB_learned_route -> learned_route_sync [[label="learned_route_sync_sb_learned_route_change_handler"]];
 	northd -> learned_route_sync [[label="learned_route_sync_northd_change_handler"]];
 	dynamic_routes [[style=filled, shape=box, fillcolor=white, label="dynamic_routes"]];

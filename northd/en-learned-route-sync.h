@@ -48,6 +48,12 @@ enum engine_input_handler_result
 learned_route_sync_sb_learned_route_change_handler(
     const struct engine_context *,
     struct engine_node *, void *data);
+enum engine_input_handler_result
+learned_route_sync_routes_handler(
+    const struct engine_context *, struct engine_node *, void *data);
+enum engine_input_handler_result
+learned_route_sync_datapath_handler(
+    const struct engine_context *, struct engine_node *, void *data);
 void *en_learned_route_sync_init(struct engine_node *, struct engine_arg *);
 void en_learned_route_sync_cleanup(void *data);
 void en_learned_route_sync_clear_tracked_data(void *data);

@@ -26614,3 +26614,54 @@ check_vrf_incremental
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Import learned routes into multiple router tables])
+AT_KEYWORDS([dynamic-routing multi-vrf])
+ovn_start
+
+check ovn-nbctl lr-add r -- set Logical_Router r options:dynamic-routing=true \
+    -- lrp-add r gw 00:00:00:00:00:01 192.0.2.1/24 \
+    -- lrp-set-options gw route_table=blue
+check ovn-nbctl --wait=sb lr-vrf-add r 101 gateway-port=gw \
+    import-table=main import-table=blue \
+    -- lr-vrf-add r 102 gateway-port=gw import-table=
+dp=$(ovn-sbctl get Port_Binding gw datapath)
+port=$(ovn-sbctl get Port_Binding gw _uuid)
+a=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=101)
+b=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=102)
+
+# The only named table is blue (ID 1).  The empty string on the second
+# VRF selects no table.
+imported_tables() {
+    ovn-sbctl dump-flows r | grep lr_in_ip_routing | \
+        grep 'ip4.dst == 203.0.113.0/24' | grep -o 'reg7 == .' | sort
+}
+for vrf in "$a" "$b"; do
+    check_uuid ovn-sbctl create Learned_Route datapath=$dp logical_port=$port \
+        ip_prefix=203.0.113.0/24 nexthop=192.0.2.2 vrf=$vrf
+done
+check ovn-nbctl --wait=sb sync
+wait_row_count Learned_Route 2
+AT_CHECK([imported_tables], [0], [dnl
+reg7 == 0
+reg7 == 1
+])
+
+# Deleting one source withdraws both of its flows.
+check ovn-sbctl destroy Learned_Route $(fetch_column Learned_Route _uuid vrf=$a)
+check ovn-nbctl --wait=sb sync
+AT_CHECK([imported_tables], [0], [])
+wait_row_count Learned_Route 1 vrf=$b
+
+# Changing import policy reuses the existing learned row.
+check ovn-nbctl --wait=sb set Dynamic_Routing_VRF "$b" import_tables=blue
+OVS_WAIT_UNTIL_EQUAL([imported_tables], [reg7 == 1])
+check ovn-nbctl --wait=sb lr-vrf-del r 102
+wait_row_count Learned_Route 0
+wait_row_count Dynamic_Routing_VRF 1
+OVS_WAIT_UNTIL([test -z "$(imported_tables)"])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])

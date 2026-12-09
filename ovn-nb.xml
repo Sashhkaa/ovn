@@ -3382,6 +3382,8 @@ or
 
     <column name="import_tables">
       Logical router route tables that receive routes learned from this VRF.
+      An empty set imports no routes.  The controller still records learned
+      routes in the Southbound database unless learning is disabled.
       The empty string denotes the default route table.
     </column>
 

@@ -936,6 +936,9 @@ void northd_indices_create(struct northd_data *data,
 
 void build_parsed_routes(const struct ovn_datapath *, struct hmap *,
                          struct simap *, struct uuidset *);
+/* Explicit name for the default OVN route table in VRF selectors. */
+#define VRF_DEFAULT_ROUTE_TABLE "main"
+
 uint32_t get_route_table_id(struct simap *, const char *);
 void routes_init(struct routes_data *);
 void routes_destroy(struct routes_data *);

@@ -225,10 +225,11 @@ route_lookup(struct hmap *route_map,
 static void
 sb_sync_learned_routes(const struct vector *learned_routes,
                        const struct sbrec_datapath_binding *datapath,
+                       const struct sbrec_dynamic_routing_vrf *vrf,
                        const struct smap *bound_ports,
                        struct ovsdb_idl_txn *ovnsb_idl_txn,
                        struct ovsdb_idl_index *sbrec_port_binding_by_name,
-                       struct ovsdb_idl_index *sbrec_learned_route_by_datapath,
+                       struct ovsdb_idl_index *lr_by_dp_vrf,
                        bool *sb_changes_pending,
                        const struct sbrec_chassis *chassis)
 {
@@ -238,10 +239,13 @@ sb_sync_learned_routes(const struct vector *learned_routes,
         HMAPX_INITIALIZER(&lrp_with_dr_port_name);
 
     struct sbrec_learned_route *filter =
-        sbrec_learned_route_index_init_row(sbrec_learned_route_by_datapath);
+        sbrec_learned_route_index_init_row(lr_by_dp_vrf);
     sbrec_learned_route_index_set_datapath(filter, datapath);
+    if (vrf) {
+        sbrec_learned_route_index_set_vrf(filter, vrf);
+    }
     SBREC_LEARNED_ROUTE_FOR_EACH_EQUAL (sb_route, filter,
-                                        sbrec_learned_route_by_datapath) {
+                                        lr_by_dp_vrf) {
         const struct sbrec_port_binding *cr_pb =
             lport_get_cr_port(sbrec_port_binding_by_name,
                               sb_route->logical_port, NULL);
@@ -256,7 +260,7 @@ sb_sync_learned_routes(const struct vector *learned_routes,
 
         if (sb_route->logical_port->chassis == chassis ||
             (cr_pb && cr_pb->chassis == chassis)) {
-            route_e = route_add_entry(&sync_routes, sb_route, false);
+            route_e = route_add_entry(&sync_routes, sb_route, vrf != NULL);
         }
 
         /* If the port is not local we don't care about it.
@@ -303,8 +307,13 @@ sb_sync_learned_routes(const struct vector *learned_routes,
     }
     hmapx_destroy(&lrp_with_dr_port_name);
 
+    bool no_vrf_learning = vrf && smap_get_bool(
+        &vrf->options, "dynamic-routing-no-learning", false);
     struct re_nl_received_route_node *learned_route;
     VECTOR_FOR_EACH_PTR (learned_routes, learned_route) {
+        if (no_vrf_learning) {
+            break;
+        }
         char *ip_prefix = normalize_v46_prefix(&learned_route->prefix,
                                                learned_route->plen);
         char *nexthop = normalize_v46(&learned_route->nexthop);
@@ -344,6 +353,9 @@ sb_sync_learned_routes(const struct vector *learned_routes,
                 }
                 sb_route = sbrec_learned_route_insert(ovnsb_idl_txn);
                 sbrec_learned_route_set_datapath(sb_route, datapath);
+                if (vrf) {
+                    sbrec_learned_route_set_vrf(sb_route, vrf);
+                }
                 sbrec_learned_route_set_logical_port(sb_route, logical_port);
                 sbrec_learned_route_set_ip_prefix(sb_route, ip_prefix);
                 sbrec_learned_route_set_nexthop(sb_route, nexthop);
@@ -358,7 +370,11 @@ sb_sync_learned_routes(const struct vector *learned_routes,
     struct route_entry *route_e;
     HMAP_FOR_EACH_POP (route_e, hmap_node, &sync_routes) {
         if (route_e->stale) {
-            sbrec_learned_route_delete(route_e->sb_route);
+            if (ovnsb_idl_txn) {
+                sbrec_learned_route_delete(route_e->sb_route);
+            } else {
+                *sb_changes_pending = true;
+            }
         }
         free(route_e);
     }
@@ -496,15 +512,11 @@ route_table_resolve_and_sync(
     HMAPX_FOR_EACH (vrf_node, vrfs) {
         const struct advertise_vrf_entry *av = vrf_node->data;
 
-        /* Learned_Route cannot yet distinguish VRFs sharing a gateway. */
-        if (av->vrf) {
-            continue;
-        }
-        sb_sync_learned_routes(&received_routes, av->datapath->db,
+        sb_sync_learned_routes(&received_routes, av->datapath->db, av->vrf,
                                &av->bound_ports,
                                r_ctx_in->ovnsb_idl_txn,
                                r_ctx_in->sbrec_port_binding_by_name,
-                               r_ctx_in->sbrec_learned_route_by_datapath,
+                               r_ctx_in->lr_by_dp_vrf,
                                &r_ctx_out->sb_changes_pending,
                                r_ctx_in->chassis);
     }
@@ -621,39 +633,46 @@ route_exchange_handle_nexthop_changes(
     return handled;
 }
 
-/* Explicit VRFs replace the implicit router VRF, including on chassis
- * with no eligible gateway for the new configuration.  Only the owner
- * of a port may withdraw routes previously learned through that port. */
+/* A name-only VRF can disappear without a Southbound configuration
+ * change.  Withdraw local rows for bindings no longer being synced. */
 static void
-withdraw_implicit_routes(const struct route_exchange_ctx_in *in,
-                         struct route_exchange_ctx_out *out)
+withdraw_inactive_routes(const struct route_exchange_ctx_in *in,
+                         struct route_exchange_ctx_out *out,
+                         const struct hmapx *active)
 {
-    struct ovsdb_idl_index *index = in->sbrec_learned_route_by_datapath;
+    struct ovsdb_idl_index *index = in->lr_by_dp_vrf;
     const struct tracked_datapath *td;
     HMAP_FOR_EACH (td, node, in->tracked_datapaths) {
-        if (!td->dp->n_dynamic_routing_vrfs) {
-            continue;
-        }
-        struct sbrec_learned_route *key =
-            sbrec_learned_route_index_init_row(index);
-        sbrec_learned_route_index_set_datapath(key, td->dp);
-        const struct sbrec_learned_route *lr;
-        SBREC_LEARNED_ROUTE_FOR_EACH_EQUAL (lr, key, index) {
-            const struct sbrec_port_binding *pb = lr->logical_port;
-            if (!pb) {
+        const struct sbrec_datapath_binding *dp = td->dp;
+        for (size_t i = 0; i < dp->n_dynamic_routing_vrfs; i++) {
+            struct sbrec_dynamic_routing_vrf *vrf =
+                dp->dynamic_routing_vrfs[i];
+            if (hmapx_contains(active, vrf)) {
                 continue;
             }
-            const struct sbrec_port_binding *cr = lport_get_cr_port(
-                in->sbrec_port_binding_by_name, pb, NULL);
-            if (lport_pb_is_chassis_resident(in->chassis, cr ? cr : pb)) {
+            struct sbrec_learned_route *key =
+                sbrec_learned_route_index_init_row(index);
+            sbrec_learned_route_index_set_datapath(key, dp);
+            sbrec_learned_route_index_set_vrf(key, vrf);
+            const struct sbrec_learned_route *lr;
+            SBREC_LEARNED_ROUTE_FOR_EACH_EQUAL (lr, key, index) {
+                const struct sbrec_port_binding *pb = lr->logical_port;
+                if (!pb) {
+                    continue;
+                }
+                const struct sbrec_port_binding *cr = lport_get_cr_port(
+                    in->sbrec_port_binding_by_name, pb, NULL);
+                if (!lport_pb_is_chassis_resident(in->chassis, cr ? cr : pb)) {
+                    continue;
+                }
                 if (in->ovnsb_idl_txn) {
                     sbrec_learned_route_delete(lr);
                 } else {
                     out->sb_changes_pending = true;
                 }
             }
+            sbrec_learned_route_index_destroy_row(key);
         }
-        sbrec_learned_route_index_destroy_row(key);
     }
 }
 
@@ -706,7 +725,7 @@ route_exchange_run(struct route_exchange_state *state,
     int error;
 
     CLEAR_ROUTE_EXCHANGE_NL_STATUS();
-    withdraw_implicit_routes(r_ctx_in, r_ctx_out);
+    struct hmapx active = HMAPX_INITIALIZER(&active);
     const struct advertise_datapath_entry *ad;
     HMAP_FOR_EACH (ad, node, r_ctx_in->announce_routes) {
         struct advertise_vrf_entry *av;
@@ -716,8 +735,13 @@ route_exchange_run(struct route_exchange_state *state,
                 continue;
             }
             advertised_routes_add(&advertised_routes, av);
+            if (av->vrf) {
+                hmapx_add(&active, CONST_CAST(void *, av->vrf));
+            }
         }
     }
+    withdraw_inactive_routes(r_ctx_in, r_ctx_out, &active);
+    hmapx_destroy(&active);
 
     struct advertised_routes_entry *arte;
     HMAP_FOR_EACH (arte, node, &advertised_routes) {
