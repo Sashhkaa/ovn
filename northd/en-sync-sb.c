@@ -83,6 +83,175 @@ en_sync_to_sb_cleanup(void *data OVS_UNUSED)
 }
 
 void *
+en_sync_to_sb_vrf_init(struct engine_node *node OVS_UNUSED,
+                       struct engine_arg *arg OVS_UNUSED)
+{
+    return NULL;
+}
+
+void
+en_sync_to_sb_vrf_cleanup(void *data OVS_UNUSED)
+{
+}
+
+static size_t
+resolve_vrf_ports(const struct ovn_datapath *od, const struct hmap *lr_ports,
+                  struct nbrec_logical_router_port **ports, size_t n_ports,
+                  struct sbrec_port_binding **bindings)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < n_ports; i++) {
+        const struct ovn_port *op = ovn_port_find(lr_ports, ports[i]->name);
+        if (op && op->od == od && op->nbrp == ports[i] && op->sb) {
+            bindings[n++] = CONST_CAST(struct sbrec_port_binding *, op->sb);
+        }
+    }
+    return n;
+}
+
+static void
+sync_router_vrfs(struct ovsdb_idl_txn *txn, const struct ovn_datapath *od,
+                 const struct hmap *lr_ports,
+                 const struct sbrec_dynamic_routing_vrf_table *sb_vrfs,
+                 const struct hmapx *shared)
+{
+    const struct nbrec_logical_router *lr = od->nbr;
+    const struct sbrec_datapath_binding *dp = od->sdp->sb_dp;
+
+    struct sbrec_dynamic_routing_vrf **vrfs =
+        xmalloc(lr->n_dynamic_routing_vrfs * sizeof *vrfs);
+    size_t n_vrfs = 0;
+    for (size_t i = 0; i < lr->n_dynamic_routing_vrfs; i++) {
+        const struct nbrec_dynamic_routing_vrf *nb =
+            lr->dynamic_routing_vrfs[i];
+        const struct uuid *uuid = &nb->header_.uuid;
+        if (hmapx_contains(shared, nb)) {
+            static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
+            VLOG_WARN_RL(&rl, "Ignoring Dynamic_Routing_VRF "UUID_FMT
+                         " referenced by multiple routers", UUID_ARGS(uuid));
+            continue;
+        }
+        if (!nb->table_id) {
+            static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
+            VLOG_WARN_RL(&rl, "Ignoring Dynamic_Routing_VRF "UUID_FMT
+                         " on router %s: table_id is required",
+                         UUID_ARGS(uuid), lr->name);
+            continue;
+        }
+
+        const struct sbrec_dynamic_routing_vrf *sb =
+            sbrec_dynamic_routing_vrf_table_get_for_uuid(sb_vrfs, uuid);
+        if (!sb) {
+            sb = sbrec_dynamic_routing_vrf_insert_persist_uuid(txn, uuid);
+        }
+        vrfs[n_vrfs++] = CONST_CAST(struct sbrec_dynamic_routing_vrf *, sb);
+        sbrec_dynamic_routing_vrf_set_name(sb, nb->name);
+        sbrec_dynamic_routing_vrf_set_table_id(sb, nb->table_id);
+        sbrec_dynamic_routing_vrf_set_import_tables(
+            sb, (const char **) nb->import_tables, nb->n_import_tables);
+        sbrec_dynamic_routing_vrf_set_export_tables(
+            sb, (const char **) nb->export_tables, nb->n_export_tables);
+        sbrec_dynamic_routing_vrf_set_options(sb, &nb->options);
+
+        struct sbrec_port_binding **ports =
+            xmalloc(MAX(nb->n_export_ports, nb->n_gateway_ports)
+                    * sizeof *ports);
+        size_t n = resolve_vrf_ports(od, lr_ports, nb->export_ports,
+                                     nb->n_export_ports, ports);
+        sbrec_dynamic_routing_vrf_set_export_ports(sb, ports, n);
+        n = resolve_vrf_ports(od, lr_ports, nb->gateway_ports,
+                              nb->n_gateway_ports, ports);
+        sbrec_dynamic_routing_vrf_set_gateway_ports(sb, ports, n);
+        free(ports);
+    }
+
+    /* Dropping the last strong reference garbage collects stale VRFs. */
+    sbrec_datapath_binding_set_dynamic_routing_vrfs(dp, vrfs, n_vrfs);
+    free(vrfs);
+}
+
+static void
+sync_vrf_routers(struct ovsdb_idl_txn *txn, struct engine_node *node,
+                 const struct northd_data *nd,
+                 const struct hmapx *routers)
+{
+    const struct sbrec_dynamic_routing_vrf_table *sb_vrfs =
+        EN_OVSDB_GET(engine_get_input("SB_dynamic_routing_vrf", node));
+
+    /* A single SB row cannot resolve ports for multiple routers.  Reject
+     * shared rows consistently, regardless of router iteration order. */
+    struct hmapx seen = HMAPX_INITIALIZER(&seen);
+    struct hmapx shared = HMAPX_INITIALIZER(&shared);
+    struct hmapx_node *n;
+    HMAPX_FOR_EACH (n, &nd->vrf_routers) {
+        const struct ovn_datapath *od = n->data;
+        const struct nbrec_logical_router *lr = od->nbr;
+        for (size_t i = 0; i < lr->n_dynamic_routing_vrfs; i++) {
+            struct nbrec_dynamic_routing_vrf *vrf =
+                lr->dynamic_routing_vrfs[i];
+            if (!hmapx_add(&seen, vrf)) {
+                hmapx_add(&shared, vrf);
+            }
+        }
+    }
+    hmapx_destroy(&seen);
+
+    HMAPX_FOR_EACH (n, routers) {
+        sync_router_vrfs(txn, n->data, &nd->lr_ports, sb_vrfs, &shared);
+    }
+    hmapx_destroy(&shared);
+}
+
+enum engine_node_state
+en_sync_to_sb_vrf_run(const struct engine_context *eng_ctx,
+                      struct engine_node *node, void *data OVS_UNUSED)
+{
+    const struct northd_data *nd = engine_get_input_data("northd", node);
+
+    /* Recover stale SB references on startup or after a full recompute,
+     * when northd has no incremental list of removed VRF owners. */
+    const struct ovn_datapath *od;
+    HMAP_FOR_EACH (od, key_node, &nd->lr_datapaths.datapaths) {
+        const struct sbrec_datapath_binding *dp = od->sdp->sb_dp;
+        if (!od->nbr->n_dynamic_routing_vrfs && dp->n_dynamic_routing_vrfs) {
+            sbrec_datapath_binding_set_dynamic_routing_vrfs(dp, NULL, 0);
+        }
+    }
+    sync_vrf_routers(eng_ctx->ovnsb_idl_txn, node, nd, &nd->vrf_routers);
+
+    return EN_UPDATED;
+}
+
+enum engine_input_handler_result
+sync_to_sb_vrf_northd_handler(const struct engine_context *eng_ctx,
+                              struct engine_node *node, void *data OVS_UNUSED)
+{
+    struct northd_data *nd = engine_get_input_data("northd", node);
+    if (!northd_has_tracked_data(&nd->trk_data)) {
+        return EN_UNHANDLED;
+    }
+    if (!northd_has_lr_vrfs_in_tracked_data(&nd->trk_data)) {
+        return EN_HANDLED_UNCHANGED;
+    }
+
+    struct hmapx_node *n;
+    HMAPX_FOR_EACH (n, &nd->trk_data.vrf_removed) {
+        const struct ovn_datapath *od = n->data;
+        sbrec_datapath_binding_set_dynamic_routing_vrfs(
+            od->sdp->sb_dp, NULL, 0);
+    }
+
+    /* Changing ownership can move a VRF or make a previously shared VRF
+     * valid again in a router that did not itself change. */
+    const struct hmapx *routers = nd->trk_data.vrf_owners_changed
+                                  ? &nd->vrf_routers
+                                  : &nd->trk_data.vrf_crupdated;
+    sync_vrf_routers(eng_ctx->ovnsb_idl_txn, node, nd, routers);
+
+    return EN_HANDLED_UPDATED;
+}
+
+void *
 en_sync_to_sb_addr_set_init(struct engine_node *node OVS_UNUSED,
                             struct engine_arg *arg OVS_UNUSED)
 {

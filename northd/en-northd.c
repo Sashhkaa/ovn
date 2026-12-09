@@ -176,6 +176,102 @@ northd_nb_logical_switch_handler(const struct engine_context *eng_ctx,
 }
 
 enum engine_input_handler_result
+northd_sb_datapath_binding_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data)
+{
+    struct northd_data *nd = data;
+    const struct sbrec_datapath_binding_table *table =
+        EN_OVSDB_GET(engine_get_input("SB_datapath_binding", node));
+    bool changed = false;
+    const struct sbrec_datapath_binding *dp;
+    SBREC_DATAPATH_BINDING_TABLE_FOR_EACH_TRACKED (dp, table) {
+        /* Datapath lifecycle changes go through datapath_sync. */
+        if (sbrec_datapath_binding_is_deleted(dp) ||
+            !sbrec_datapath_binding_is_updated(
+                dp, SBREC_DATAPATH_BINDING_COL_DYNAMIC_ROUTING_VRFS)) {
+            continue;
+        }
+
+        struct ovn_datapath *od = ovn_datapath_from_sbrec_(
+            &nd->lr_datapaths.datapaths, dp);
+        if (!od) {
+            continue;
+        }
+        if (od->nbr->n_dynamic_routing_vrfs) {
+            hmapx_add(&nd->trk_data.vrf_crupdated, od);
+        } else if (dp->n_dynamic_routing_vrfs) {
+            hmapx_add(&nd->trk_data.vrf_removed, od);
+        } else {
+            continue;
+        }
+        changed = true;
+    }
+
+    if (changed) {
+        nd->trk_data.type |= NORTHD_TRACKED_VRFS;
+    }
+    return changed ? EN_HANDLED_UPDATED : EN_HANDLED_UNCHANGED;
+}
+
+static enum engine_input_handler_result
+northd_track_changed_vrfs(struct northd_data *nd, const struct uuidset *vrfs)
+{
+    bool changed = false;
+    struct hmapx_node *n;
+    HMAPX_FOR_EACH (n, &nd->vrf_routers) {
+        struct ovn_datapath *od = n->data;
+        for (size_t i = 0; i < od->nbr->n_dynamic_routing_vrfs; i++) {
+            const struct nbrec_dynamic_routing_vrf *vrf =
+                od->nbr->dynamic_routing_vrfs[i];
+            if (uuidset_contains(vrfs, &vrf->header_.uuid)) {
+                hmapx_add(&nd->trk_data.vrf_crupdated, od);
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        nd->trk_data.type |= NORTHD_TRACKED_VRFS;
+    }
+    return changed ? EN_HANDLED_UPDATED : EN_HANDLED_UNCHANGED;
+}
+
+enum engine_input_handler_result
+northd_nb_vrf_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                      struct engine_node *node, void *data)
+{
+    const struct nbrec_dynamic_routing_vrf_table *table =
+        EN_OVSDB_GET(engine_get_input("NB_dynamic_routing_vrf", node));
+    struct uuidset changed = UUIDSET_INITIALIZER(&changed);
+    const struct nbrec_dynamic_routing_vrf *vrf;
+    NBREC_DYNAMIC_ROUTING_VRF_TABLE_FOR_EACH_TRACKED (vrf, table) {
+        uuidset_insert(&changed, &vrf->header_.uuid);
+    }
+    enum engine_input_handler_result result =
+        northd_track_changed_vrfs(data, &changed);
+    uuidset_destroy(&changed);
+    return result;
+}
+
+enum engine_input_handler_result
+northd_sb_vrf_handler(const struct engine_context *eng_ctx OVS_UNUSED,
+                      struct engine_node *node, void *data)
+{
+    const struct sbrec_dynamic_routing_vrf_table *table =
+        EN_OVSDB_GET(engine_get_input("SB_dynamic_routing_vrf", node));
+    struct uuidset changed = UUIDSET_INITIALIZER(&changed);
+    const struct sbrec_dynamic_routing_vrf *vrf;
+    SBREC_DYNAMIC_ROUTING_VRF_TABLE_FOR_EACH_TRACKED (vrf, table) {
+        uuidset_insert(&changed, &vrf->header_.uuid);
+    }
+    enum engine_input_handler_result result =
+        northd_track_changed_vrfs(data, &changed);
+    uuidset_destroy(&changed);
+    return result;
+}
+
+enum engine_input_handler_result
 northd_sb_port_binding_handler(const struct engine_context *eng_ctx OVS_UNUSED,
                                struct engine_node *node, void *data)
 {
@@ -209,7 +305,8 @@ northd_nb_logical_router_handler(
 
     if (northd_has_lr_nats_in_tracked_data(&nd->trk_data) ||
         northd_has_lrouters_in_tracked_data(&nd->trk_data) ||
-        northd_has_lr_route_in_tracked_data(&nd->trk_data)) {
+        northd_has_lr_route_in_tracked_data(&nd->trk_data) ||
+        northd_has_lr_vrfs_in_tracked_data(&nd->trk_data)) {
         return EN_HANDLED_UPDATED;
     }
 

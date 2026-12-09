@@ -987,6 +987,14 @@ init_ls_other_config(struct ovn_datapath *od)
     od->has_evpn_vni = ovn_is_valid_vni(vni);
 }
 
+static void
+index_vrf_router(struct hmapx *vrf_routers, struct ovn_datapath *od)
+{
+    if (od->nbr->n_dynamic_routing_vrfs) {
+        hmapx_add(vrf_routers, od);
+    }
+}
+
 /* Initializes 'ls_datapaths' to contain a "struct ovn_datapath" for every
  * logical switch, and initializes 'lr_datapaths' to contain a
  * "struct ovn_datapath" for every logical router.
@@ -994,9 +1002,10 @@ init_ls_other_config(struct ovn_datapath *od)
 static void
 build_datapaths(const struct ovn_synced_logical_switch_map *ls_map,
                 const struct ovn_synced_logical_router_map *lr_map,
-                struct ovn_datapaths *ls_datapaths,
-                struct ovn_datapaths *lr_datapaths)
+                struct northd_data *nd)
 {
+    struct ovn_datapaths *ls_datapaths = &nd->ls_datapaths;
+    struct ovn_datapaths *lr_datapaths = &nd->lr_datapaths;
     struct ovn_synced_logical_switch *ls;
     HMAP_FOR_EACH (ls, hmap_node, &ls_map->synced_switches) {
         struct ovn_datapath *od =
@@ -1013,6 +1022,7 @@ build_datapaths(const struct ovn_synced_logical_switch_map *ls_map,
             ovn_datapath_create(&lr_datapaths->datapaths,
                                 &lr->nb->header_.uuid,
                                 NULL, lr->nb, lr->sdp);
+        index_vrf_router(&nd->vrf_routers, od);
         if (smap_get(&od->nbr->options, "chassis")) {
             od->is_gw_router = true;
         }
@@ -4669,6 +4679,9 @@ destroy_northd_data_tracked_changes(struct northd_data *nd)
     hmapx_clear(&trk_changes->ls_with_changed_acls);
     hmapx_clear(&trk_changes->ls_with_changed_ipam);
     destroy_tracked_dps(&trk_changes->trk_switches);
+    hmapx_clear(&trk_changes->vrf_crupdated);
+    hmapx_clear(&trk_changes->vrf_removed);
+    trk_changes->vrf_owners_changed = false;
     destroy_tracked_dps(&trk_changes->trk_routers);
     trk_changes->type = NORTHD_TRACKED_NONE;
 }
@@ -4680,6 +4693,9 @@ init_northd_tracked_data(struct northd_data *nd)
     trk_data->type = NORTHD_TRACKED_NONE;
     hmapx_init(&trk_data->trk_routers.crupdated);
     hmapx_init(&trk_data->trk_routers.deleted);
+    hmapx_init(&trk_data->vrf_crupdated);
+    hmapx_init(&trk_data->vrf_removed);
+    trk_data->vrf_owners_changed = false;
     hmapx_init(&trk_data->trk_switches.crupdated);
     hmapx_init(&trk_data->trk_switches.deleted);
     hmapx_init(&trk_data->trk_lsps.created);
@@ -4713,6 +4729,8 @@ destroy_northd_tracked_data(struct northd_data *nd)
     hmapx_destroy(&trk_data->ls_with_changed_ipam);
     hmapx_destroy(&trk_data->trk_routers.crupdated);
     hmapx_destroy(&trk_data->trk_routers.deleted);
+    hmapx_destroy(&trk_data->vrf_crupdated);
+    hmapx_destroy(&trk_data->vrf_removed);
 }
 
 /* Check if a changed LSP can be handled incrementally within the I-P engine
@@ -5549,7 +5567,8 @@ lr_changes_can_be_handled(const struct nbrec_logical_router *lr)
                 || col == NBREC_LOGICAL_ROUTER_COL_LOAD_BALANCER_GROUP
                 || col == NBREC_LOGICAL_ROUTER_COL_NAT
                 || col == NBREC_LOGICAL_ROUTER_COL_STATIC_ROUTES
-                || col == NBREC_LOGICAL_ROUTER_COL_POLICIES) {
+                || col == NBREC_LOGICAL_ROUTER_COL_POLICIES
+                || col == NBREC_LOGICAL_ROUTER_COL_DYNAMIC_ROUTING_VRFS) {
                 continue;
             }
             return false;
@@ -5650,6 +5669,11 @@ northd_handle_lr_changes(const struct northd_input *ni,
             &nd->lr_datapaths.datapaths, &new_lr->header_.uuid,
             NULL, new_lr, synced->sdp);
         ods_assign_array_index(&nd->lr_datapaths, od);
+        if (new_lr->n_dynamic_routing_vrfs) {
+            index_vrf_router(&nd->vrf_routers, od);
+            hmapx_add(&nd->trk_data.vrf_crupdated, od);
+            nd->trk_data.vrf_owners_changed = true;
+        }
 
         od->is_gw_router = !!smap_get(&od->nbr->options, "chassis");
         od->dynamic_routing = smap_get_bool(&od->nbr->options,
@@ -5669,6 +5693,23 @@ northd_handle_lr_changes(const struct northd_input *ni,
          * load balancer group changes and NAT changes. */
         if (!lr_changes_can_be_handled(changed_lr)) {
             goto fail;
+        }
+
+        if (nbrec_logical_router_is_updated(
+                changed_lr, NBREC_LOGICAL_ROUTER_COL_DYNAMIC_ROUTING_VRFS)) {
+            struct ovn_datapath *od = ovn_datapath_find_(
+                &nd->lr_datapaths.datapaths, &changed_lr->header_.uuid);
+            if (!od) {
+                goto fail;
+            }
+
+            if (changed_lr->n_dynamic_routing_vrfs) {
+                index_vrf_router(&nd->vrf_routers, od);
+                hmapx_add(&nd->trk_data.vrf_crupdated, od);
+            } else if (hmapx_find_and_delete(&nd->vrf_routers, od)) {
+                hmapx_add(&nd->trk_data.vrf_removed, od);
+            }
+            nd->trk_data.vrf_owners_changed = true;
         }
 
         if (is_lr_nats_changed(changed_lr)) {
@@ -5733,6 +5774,9 @@ northd_handle_lr_changes(const struct northd_input *ni,
             free(od->lr_group);
         }
 
+        if (hmapx_find_and_delete(&nd->vrf_routers, od)) {
+            nd->trk_data.vrf_owners_changed = true;
+        }
         hmap_remove(&nd->lr_datapaths.datapaths, &od->key_node);
         sparse_array_remove(&nd->lr_datapaths.dps, od->sdp->index);
 
@@ -5741,6 +5785,9 @@ northd_handle_lr_changes(const struct northd_input *ni,
 
     if (!hmapx_is_empty(&nd->trk_data.trk_nat_lrs)) {
         nd->trk_data.type |= NORTHD_TRACKED_LR_NATS;
+    }
+    if (nd->trk_data.vrf_owners_changed) {
+        nd->trk_data.type |= NORTHD_TRACKED_VRFS;
     }
     if (!hmapx_is_empty(&nd->trk_data.trk_lrs_routes)) {
         nd->trk_data.type |= NORTHD_TRACKED_LR_ROUTES;
@@ -21861,6 +21908,7 @@ northd_init(struct northd_data *data)
 {
     ovn_datapaths_init(&data->ls_datapaths);
     ovn_datapaths_init(&data->lr_datapaths);
+    hmapx_init(&data->vrf_routers);
     hmap_init(&data->ls_ports);
     hmap_init(&data->lr_ports);
     hmap_init(&data->lb_datapaths_map);
@@ -21938,6 +21986,7 @@ northd_destroy(struct northd_data *data)
      */
     cleanup_macam();
 
+    hmapx_destroy(&data->vrf_routers);
     destroy_datapaths_and_ports(&data->ls_datapaths, &data->lr_datapaths,
                                 &data->ls_ports, &data->lr_ports);
 
@@ -22030,10 +22079,7 @@ ovnnb_db_run(struct northd_input *input_data,
 
     vxlan_mode = input_data->vxlan_mode;
 
-    build_datapaths(input_data->synced_lses,
-                    input_data->synced_lrs,
-                    &data->ls_datapaths,
-                    &data->lr_datapaths);
+    build_datapaths(input_data->synced_lses, input_data->synced_lrs, data);
     build_lb_datapaths(input_data->lbs, input_data->lbgrps,
                        &data->ls_datapaths, &data->lr_datapaths,
                        &data->lb_datapaths_map, &data->lb_group_datapaths_map);

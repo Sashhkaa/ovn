@@ -26523,3 +26523,94 @@ AT_CHECK([ovn-sbctl lflow-list lr | grep "lr_in_policy[[^_]]" | ovn_strip_lflows
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Dynamic routing VRF synchronization])
+AT_KEYWORDS([dynamic-routing multi-vrf])
+ovn_start
+
+check ovn-nbctl --wait=sb lr-add lr0 \
+    -- lrp-add lr0 inside 00:00:00:00:00:01 10.0.0.1/24 \
+    -- lr-add lr1 -- lrp-add lr1 outside 00:00:00:00:00:02 192.0.2.1/24
+inside=$(fetch_column nb:Logical_Router_Port _uuid name=inside)
+sb_inside=$(fetch_column Port_Binding _uuid logical_port=inside)
+
+clear_vrf_stats() {
+    check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+}
+
+check_vrf_incremental() {
+    check_engine_compute northd incremental
+    check_engine_compute sync_to_sb_vrf incremental
+}
+
+# 1. Attach the first VRF to an existing router.
+clear_vrf_stats
+check ovn-nbctl --wait=sb lr-vrf-add lr0 101
+a=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=101)
+check_column "$a" Dynamic_Routing_VRF _uuid
+check_column "$a" Datapath_Binding dynamic_routing_vrfs external_ids:name=lr0
+check_vrf_incremental
+
+# 2. Attach another VRF to the same router.
+clear_vrf_stats
+check ovn-nbctl --wait=sb lr-vrf-add lr0 102
+b=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=102)
+check_column "$a $b" Dynamic_Routing_VRF _uuid
+check_column "$a $b" Datapath_Binding dynamic_routing_vrfs external_ids:name=lr0
+check_vrf_incremental
+
+# 3. Add an import table and then an export port to the existing VRF.
+clear_vrf_stats
+check ovn-nbctl --wait=sb add Dynamic_Routing_VRF "$a" import_tables blue
+check_column blue Dynamic_Routing_VRF import_tables table_id=101
+check_vrf_incremental
+
+clear_vrf_stats
+check ovn-nbctl --wait=sb add Dynamic_Routing_VRF "$a" export_ports "$inside"
+check_column "$sb_inside" Dynamic_Routing_VRF export_ports table_id=101
+check_vrf_incremental
+
+# 4. Reject a shared VRF and restore it when only one router references it.
+clear_vrf_stats
+check ovn-nbctl --wait=sb add Logical_Router lr1 dynamic_routing_vrfs "$b"
+check_column "$a" Dynamic_Routing_VRF _uuid
+check_column "$a" Datapath_Binding dynamic_routing_vrfs external_ids:name=lr0
+check_column "" Datapath_Binding dynamic_routing_vrfs external_ids:name=lr1
+check_vrf_incremental
+
+clear_vrf_stats
+check ovn-nbctl --wait=sb remove Logical_Router lr0 dynamic_routing_vrfs "$b"
+check_column "$a $b" Dynamic_Routing_VRF _uuid
+check_column "$b" Datapath_Binding dynamic_routing_vrfs external_ids:name=lr1
+check_vrf_incremental
+
+# 5. Remove the last VRF from lr0 and keep its datapath.
+clear_vrf_stats
+check ovn-nbctl --wait=sb lr-vrf-del lr0 101
+check_column "$b" Dynamic_Routing_VRF _uuid
+check_row_count Datapath_Binding 1 external_ids:name=lr0
+check_column "" Datapath_Binding dynamic_routing_vrfs external_ids:name=lr0
+check_vrf_incremental
+
+# 6. Deleting a router with a port uses the full northd recompute.
+clear_vrf_stats
+check ovn-nbctl --wait=sb lr-del lr1
+check_row_count Datapath_Binding 0 external_ids:name=lr1
+check_row_count Dynamic_Routing_VRF 0
+check_engine_compute northd recompute
+check_engine_compute sync_to_sb_vrf recompute
+
+# Deleting a portless router with a VRF is incremental.
+check ovn-nbctl --wait=sb lr-add lr2 -- lr-vrf-add lr2 103
+c=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=103)
+check_column "$c" Datapath_Binding dynamic_routing_vrfs external_ids:name=lr2
+clear_vrf_stats
+check ovn-nbctl --wait=sb lr-del lr2
+check_row_count Datapath_Binding 0 external_ids:name=lr2
+check_row_count Dynamic_Routing_VRF 0
+check_vrf_incremental
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])

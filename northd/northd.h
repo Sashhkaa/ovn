@@ -161,6 +161,7 @@ enum northd_tracked_data_type {
     NORTHD_TRACKED_SWITCHES = (1 << 5),
     NORTHD_TRACKED_ROUTERS  = (1 << 6),
     NORTHD_TRACKED_LR_ROUTES = (1 << 7),
+    NORTHD_TRACKED_VRFS      = (1 << 8),
 };
 
 /* Track what's changed in the northd engine node.
@@ -171,6 +172,9 @@ struct northd_tracked_data {
     enum northd_tracked_data_type type;
     struct tracked_dps trk_switches;
     struct tracked_dps trk_routers;
+    struct hmapx vrf_crupdated;
+    struct hmapx vrf_removed;
+    bool vrf_owners_changed;
     struct tracked_ovn_ports trk_lsps;
     struct tracked_lbs trk_lbs;
 
@@ -199,6 +203,7 @@ struct northd_data {
     /* Global state for 'en-northd'. */
     struct ovn_datapaths ls_datapaths;
     struct ovn_datapaths lr_datapaths;
+    struct hmapx vrf_routers;
     struct hmap ls_ports;
     struct hmap lr_ports;
     struct hmap lb_datapaths_map;
@@ -1090,18 +1095,24 @@ northd_has_ls_acls_in_tracked_data(struct northd_tracked_data *trk_nd_changes)
 
 static inline bool
 northd_has_lswitches_in_tracked_data(
-        struct northd_tracked_data *trk_nd_changes)
+    struct northd_tracked_data *trk_nd_changes)
 {
     return trk_nd_changes->type & NORTHD_TRACKED_SWITCHES;
 }
 
 static inline bool
 northd_has_lrouters_in_tracked_data(
-        struct northd_tracked_data *trk_nd_changes)
+    struct northd_tracked_data *trk_nd_changes)
 {
     return trk_nd_changes->type & NORTHD_TRACKED_ROUTERS;
 }
 
+static inline bool
+northd_has_lr_vrfs_in_tracked_data(
+    struct northd_tracked_data *trk_nd_changes)
+{
+    return trk_nd_changes->type & NORTHD_TRACKED_VRFS;
+}
 /* Returns 'true' if the IPv4 'addr' is on the same subnet with one of the
  * IPs configured on the router port.
  */
