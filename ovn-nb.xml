@@ -3474,6 +3474,11 @@ or
       required.
     </column>
 
+    <column name="metric">
+      Offset added to 1000 for the Linux route metric of routes that OVN
+      installs in this VRF.  Defaults to zero.
+    </column>
+
     <column name="import_tables">
       Logical router route tables that receive routes learned from this VRF.
       An empty set imports no routes.  The controller still records learned

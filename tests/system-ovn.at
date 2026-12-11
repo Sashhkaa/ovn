@@ -16348,6 +16348,13 @@ check ovn-nbctl set Logical_Router r \
 OVN_ROUTE_EQUAL([ovnvrf1801], [blackhole 198.51.100.0/24 proto ovn metric 1000])
 OVN_ROUTE_EQUAL([ovn-blue], [blackhole 198.51.100.0/24 proto ovn metric 1000])
 
+# A metric-only update replaces the installed route in the selected VRF.
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" metric=25
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 198.51.100.0/24 proto ovn metric 1025])
+OVN_ROUTE_EQUAL([ovnvrf1801], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" metric=0
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+
 # Both VRFs remain export targets in SB.  Only the local one receives
 # the route until the other gateway becomes eligible again.
 check ovn-nbctl clear Dynamic_Routing_VRF "$blue" gateway_ports

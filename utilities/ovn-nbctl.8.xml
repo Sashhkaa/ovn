@@ -1232,6 +1232,11 @@
           name when OVN manages the VRF.
         </p>
         <p>
+          Use <code>metric=</code><var>offset</var> to set the Linux route
+          metric to 1000 plus <var>offset</var> for routes installed in this
+          VRF.  The offset defaults to zero.
+        </p>
+        <p>
           Use <code>options:dynamic-routing-no-learning=true</code> to
           disable learning and remove learned routes for this VRF.
           Use <code>options:dynamic-routing-maintain-vrf=true</code> to have

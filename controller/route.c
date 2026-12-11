@@ -40,7 +40,6 @@
 
 VLOG_DEFINE_THIS_MODULE(exchange);
 
-#define PRIORITY_DEFAULT 1000
 #define PRIORITY_LOCAL_BOUND 100
 
 /* Discover the veth peer interface name of 'iface' using the
@@ -871,7 +870,7 @@ route_run(struct route_ctx_in *r_ctx_in,
 
         bool distributed_lb = route_is_distributed_lb(route);
 
-        unsigned int priority = PRIORITY_DEFAULT;
+        unsigned int priority = OVN_ROUTE_METRIC_DEFAULT;
         if (route->tracked_port) {
             bool tracked_port_local;
             bool local_only_eligible = route_is_local_only_eligible(
@@ -914,7 +913,8 @@ route_run(struct route_ctx_in *r_ctx_in,
             struct advertise_vrf_entry *av =
                 advertise_vrf_find(ad, route->vrfs[i]);
             if (av) {
-                add_advertised_route(av, &prefix, plen, priority);
+                uint32_t metric = OVN_ROUTE_METRIC_DEFAULT + av->vrf->metric;
+                add_advertised_route(av, &prefix, plen, metric);
             }
         }
     }

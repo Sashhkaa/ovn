@@ -461,7 +461,7 @@ Logical router port commands:\n\
 \n\
 Dynamic routing VRF commands:\n\
   [--may-exist] lr-vrf-add ROUTER TABLE_ID [KEY=VALUE]...\n\
-                            add a VRF with optional name, gateway-port,\n\
+                            add a VRF with optional name, metric, gateway-port,\n\
                             export-port, import-table, export-table, options:KEY\n\
   [--if-exists] lr-vrf-del ROUTER TABLE_ID\n\
                             remove a VRF from ROUTER\n\
@@ -6361,6 +6361,7 @@ nbctl_pre_lr_vrf_list(struct ctl_context *ctx)
     nbctl_pre_lr_vrf(ctx);
     ovsdb_idl_add_column(ctx->idl, &nbrec_logical_router_port_col_name);
     ovsdb_idl_add_column(ctx->idl, &nbrec_dynamic_routing_vrf_col_name);
+    ovsdb_idl_add_column(ctx->idl, &nbrec_dynamic_routing_vrf_col_metric);
     ovsdb_idl_add_column(ctx->idl, &nbrec_dynamic_routing_vrf_col_options);
     ovsdb_idl_add_column(ctx->idl, &nbrec_dynamic_routing_vrf_col_import_tables);
     ovsdb_idl_add_column(ctx->idl, &nbrec_dynamic_routing_vrf_col_export_tables);
@@ -6381,6 +6382,7 @@ lr_vrf_create(struct ctl_context *ctx, const struct nbrec_logical_router *lr,
 {
     struct nbrec_dynamic_routing_vrf *vrf = NULL;
     const char *name = NULL;
+    long long metric = 0;
     char *key = NULL;
     char *error = NULL;
     struct smap options = SMAP_INITIALIZER(&options);
@@ -6407,6 +6409,12 @@ lr_vrf_create(struct ctl_context *ctx, const struct nbrec_logical_router *lr,
                 goto out;
             }
             name = value;
+        } else if (!strcmp(key, "metric")) {
+            if (!str_to_llong(value, 10, &metric) || metric < 0 ||
+                metric > UINT32_MAX - OVN_ROUTE_METRIC_DEFAULT) {
+                ctl_error(ctx, "invalid VRF metric %s", value);
+                goto out;
+            }
         } else if (!strcmp(key, "import-table")) {
             imports[ni++] = value;
         } else if (!strcmp(key, "export-table")) {
@@ -6444,6 +6452,7 @@ lr_vrf_create(struct ctl_context *ctx, const struct nbrec_logical_router *lr,
 
     vrf = nbrec_dynamic_routing_vrf_insert(ctx->txn);
     nbrec_dynamic_routing_vrf_set_table_id(vrf, id);
+    nbrec_dynamic_routing_vrf_set_metric(vrf, metric);
     if (name) {
         nbrec_dynamic_routing_vrf_set_name(vrf, name);
     }
@@ -6641,6 +6650,9 @@ nbctl_lr_vrf_list(struct ctl_context *ctx)
         ds_put_format(out, "%"PRId64, v->table_id);
         if (v->name) {
             lr_vrf_print_setting(out, "name", v->name);
+        }
+        if (v->metric) {
+            ds_put_format(out, " metric=%"PRId64, v->metric);
         }
         lr_vrf_print_ports(out, "gateway-port", v->gateway_ports,
                            v->n_gateway_ports);
