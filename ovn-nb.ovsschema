@@ -1,7 +1,7 @@
 {
     "name": "OVN_Northbound",
-    "version": "7.20.0",
-    "cksum": "1203033508 47066",
+    "version": "7.21.0",
+    "cksum": "491362592 47233",
     "tables": {
         "NB_Global": {
             "columns": {
@@ -529,6 +529,9 @@
                     "type": {"key": {"type": "integer", "minInteger": 1,
                                      "maxInteger": 4294967295},
                              "min": 1, "max": 1}},
+                "metric": {
+                    "type": {"key": {"type": "integer", "minInteger": 0,
+                                     "maxInteger": 4294966295}}},
                 "import_tables": {
                     "type": {"key": "string", "min": 0, "max": "unlimited"}},
                 "export_tables": {

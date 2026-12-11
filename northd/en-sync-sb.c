@@ -146,6 +146,7 @@ sync_router_vrfs(struct ovsdb_idl_txn *txn, const struct ovn_datapath *od,
         vrfs[n_vrfs++] = CONST_CAST(struct sbrec_dynamic_routing_vrf *, sb);
         sbrec_dynamic_routing_vrf_set_name(sb, nb->name);
         sbrec_dynamic_routing_vrf_set_table_id(sb, nb->table_id);
+        sbrec_dynamic_routing_vrf_set_metric(sb, nb->metric);
         sbrec_dynamic_routing_vrf_set_import_tables(
             sb, (const char **) nb->import_tables, nb->n_import_tables);
         sbrec_dynamic_routing_vrf_set_export_tables(

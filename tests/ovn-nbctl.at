@@ -3784,12 +3784,12 @@ AT_CHECK([ovn-nbctl lr-add r -- lr-add other \
     -- lr-vrf-add r 101 gateway-port=gw import-table=blue import-table=main \
     -- lr-vrf-add r 4294967295 -- lr-vrf-add other 101])
 gw=$(ovn-nbctl get Logical_Router_Port gw _uuid)
-AT_CHECK([ovn-nbctl lr-vrf-add r 102 export-port="$gw" name=blue \
+AT_CHECK([ovn-nbctl lr-vrf-add r 102 export-port="$gw" name=blue metric=25 \
     export-table=red options:dynamic-routing-maintain-vrf=true])
 AT_CHECK([ovn-nbctl --may-exist lr-vrf-add r 102 name=ignored])
 AT_CHECK([ovn-nbctl lr-vrf-list r], [0], [dnl
 101 gateway-port=gw import-table=blue import-table=main
-102 name=blue export-port=gw export-table=red options:dynamic-routing-maintain-vrf=true
+102 name=blue metric=25 export-port=gw export-table=red options:dynamic-routing-maintain-vrf=true
 4294967295
 ])
 AT_CHECK([ovn-nbctl lr-vrf-add r 101], [1], [], [ignore])
@@ -3797,6 +3797,8 @@ AT_CHECK([ovn-nbctl lr-vrf-add r 0], [1], [], [ignore])
 AT_CHECK([ovn-nbctl lr-vrf-add r 4294967296], [1], [], [ignore])
 AT_CHECK([ovn-nbctl lr-vrf-add other 102 gateway-port=gw], [1], [], [ignore])
 AT_CHECK([ovn-nbctl lr-vrf-add r 103 unknown=value], [1], [], [ignore])
+AT_CHECK([ovn-nbctl lr-vrf-add r 103 metric=-1], [1], [], [ignore])
+AT_CHECK([ovn-nbctl lr-vrf-add r 103 metric=4294966296], [1], [], [ignore])
 AT_CHECK([ovn-nbctl lr-vrf-del r 101 -- lr-vrf-del r 102 \
     -- lr-vrf-del r 4294967295])
 AT_CHECK([ovn-nbctl lr-vrf-list r])

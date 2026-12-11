@@ -35,6 +35,7 @@
 #define ROUTE_ORIGIN_LB "loadbalancer"
 #define ROUTE_ORIGIN_CONNECTED_DYNAMIC "connected-dynamic"
 #define ROUTE_OVERRIDE_CONNECTED "override-connected"
+#define OVN_ROUTE_METRIC_DEFAULT 1000
 
 #define OVN_AR_SOURCE_ID "source"
 #define OVN_AR_DISTRIBUTED_LB_ID "distributed-lb"

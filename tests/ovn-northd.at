@@ -25953,6 +25953,11 @@ check_column blue Dynamic_Routing_VRF import_tables table_id=101
 check_vrf_incremental
 
 clear_vrf_stats
+check ovn-nbctl --wait=sb set Dynamic_Routing_VRF "$a" metric=25
+check_column 25 Dynamic_Routing_VRF metric table_id=101
+check_vrf_incremental
+
+clear_vrf_stats
 check ovn-nbctl --wait=sb add Dynamic_Routing_VRF "$a" export_ports "$inside"
 check_column "$sb_inside" Dynamic_Routing_VRF export_ports table_id=101
 check_vrf_incremental
