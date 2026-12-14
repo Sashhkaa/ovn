@@ -3314,7 +3314,7 @@ physical_consider_evpn_binding(const struct evpn_binding *binding,
         put_load_bytes(&binding->remote_ip, sizeof binding->remote_ip,
                        MFF_TUN_IPV6_DST, 0, 128, ofpacts);
     }
-    put_load(binding->vni, MFF_TUN_ID, 0, 24, ofpacts);
+    put_load(binding->egress_vni, MFF_TUN_ID, 0, 24, ofpacts);
 
     size_t ofpacts_size = ofpacts->size;
     ofpact_put_OUTPUT(ofpacts)->port = binding->tunnel_ofport;
@@ -3407,7 +3407,7 @@ physical_consider_evpn_multicast(const struct evpn_multicast_group *mc_group,
     uint32_t multicast_tunnel_keys[] = {OVN_MCAST_FLOOD_TUNNEL_KEY,
                                         OVN_MCAST_UNKNOWN_TUNNEL_KEY,
                                         OVN_MCAST_FLOOD_L2_TUNNEL_KEY};
-    put_load(mc_group->vni, MFF_TUN_ID, 0, 24, ofpacts);
+    put_load(mc_group->egress_vni, MFF_TUN_ID, 0, 24, ofpacts);
 
     const struct evpn_binding *binding = NULL;
     if (local_ip4) {

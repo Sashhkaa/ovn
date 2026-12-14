@@ -993,6 +993,16 @@
         </ul>
       </column>
 
+      <column name="other_config" key="dynamic-routing-egress-vni"
+              type='{"type": "integer", "minInteger": 0,
+                     "maxInteger": 16777215}'>
+        Override the VXLAN VNI for all traffic sent to remote EVPN VTEPs,
+        including flooded traffic.  The switch still uses
+        <ref column="other_config" key="dynamic-routing-vni"/> for ingress,
+        VTEP lookup and local tunnel IP selection.  If unset or invalid,
+        the switch uses that VNI for egress as well.
+      </column>
+
       <column name="other_config" key="dynamic-routing-bridge-ifname">
        Set the interface name for the bridge used for EVPN integration.
        Only relevant if <ref column="other_config" key="dynamic-routing-vni"

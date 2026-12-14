@@ -113,6 +113,12 @@ evpn_binding_run(const struct evpn_binding_ctx_in *b_ctx_in,
         }
 
         bool updated = false;
+        mc_group->egress_vni = edp->egress_vni;
+        if (binding->egress_vni != edp->egress_vni) {
+            binding->egress_vni = edp->egress_vni;
+            updated = true;
+        }
+
         if (binding->tunnel_ofport != tun->ofport) {
             binding->tunnel_ofport = tun->ofport;
             updated = true;
@@ -311,10 +317,13 @@ collect_evpn_datapaths(const struct hmap *local_datapaths,
             continue;
         }
 
+        int64_t egress_vni = ovn_smap_get_llong(
+            &ld->datapath->external_ids, "dynamic-routing-egress-vni", -1);
         struct evpn_datapath *edp = xmalloc(sizeof *edp);
         *edp = (struct evpn_datapath) {
             .ldp = ld,
             .vni = vni,
+            .egress_vni = ovn_is_valid_vni(egress_vni) ? egress_vni : vni,
         };
 
         hmap_insert(evpn_datapaths, &edp->hmap_node, edp->vni);
