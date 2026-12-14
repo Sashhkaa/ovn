@@ -59,6 +59,7 @@ struct evpn_binding {
     /* IP address of the remote VTEP. */
     struct in6_addr remote_ip;
     uint32_t vni;
+    uint32_t egress_vni;
     /* Local tunnel key to identify the binding. */
     uint32_t binding_key;
 
@@ -81,6 +82,7 @@ struct evpn_multicast_group {
     /* Contains pointers to 'struct evpn_bindings'. */
     struct hmapx bindings;
     uint32_t vni;
+    uint32_t egress_vni;
 };
 
 void evpn_binding_run(const struct evpn_binding_ctx_in *,

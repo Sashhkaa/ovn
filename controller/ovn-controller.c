@@ -6904,7 +6904,9 @@ evpn_vtep_binding_datapath_binding_handler(struct engine_node *node,
         }
 
         if (sbrec_datapath_binding_is_updated(
-                dp, SBREC_DATAPATH_BINDING_COL_TUNNEL_KEY)) {
+                dp, SBREC_DATAPATH_BINDING_COL_TUNNEL_KEY) ||
+            sbrec_datapath_binding_is_updated(
+                dp, SBREC_DATAPATH_BINDING_COL_EXTERNAL_IDS)) {
             return EN_UNHANDLED;
         }
     }

@@ -139,6 +139,12 @@ gather_external_ids(const struct nbrec_logical_switch *nbs,
     const char *vni = smap_get(&nbs->other_config, "dynamic-routing-vni");
     if (vni) {
         smap_add(external_ids, "dynamic-routing-vni", vni);
+        const char *egress_vni = smap_get(&nbs->other_config,
+                                          "dynamic-routing-egress-vni");
+        if (egress_vni) {
+            smap_add(external_ids, "dynamic-routing-egress-vni", egress_vni);
+        }
+
 
         const char *bridge_ifname =
             get_dynamic_device_name(nbs, "dynamic-routing-bridge-ifname");

@@ -113,6 +113,18 @@ evpn_binding_run(const struct evpn_binding_ctx_in *b_ctx_in,
         }
 
         bool updated = false;
+        int64_t egress_vni = ovn_smap_get_llong(
+            &edp->ldp->datapath->external_ids, "dynamic-routing-egress-vni",
+            -1);
+        if (!ovn_is_valid_vni(egress_vni)) {
+            egress_vni = binding->vni;
+        }
+        mc_group->egress_vni = egress_vni;
+        if (binding->egress_vni != egress_vni) {
+            binding->egress_vni = egress_vni;
+            updated = true;
+        }
+
         if (binding->tunnel_ofport != tun->ofport) {
             binding->tunnel_ofport = tun->ofport;
             updated = true;
