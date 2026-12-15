@@ -3118,6 +3118,34 @@ tcp.flags = RST;
           the tag will affect efficiency, while adding wrong value will affect
           correctness.
         </dd>
+        <dt>inport_key</dt>
+        <dd>
+          An optional tag for a logical switch or router flow whose match
+          requires a specific <code>inport</code>.  The value is the assigned
+          <ref table="Port_Binding" column="tunnel_key"/>.
+          <code>in_out_port</code> takes precedence when present.
+        </dd>
+        <dt>outport_key</dt>
+        <dd>
+          An optional tag for a logical switch or router flow whose match
+          requires a specific <code>outport</code>.  The value is the assigned
+          <ref table="Port_Binding" column="tunnel_key"/>.
+          A flow can carry both <code>inport_key</code> and
+          <code>outport_key</code>.  <code>in_out_port</code> takes precedence
+          over both when present.
+        </dd>
+        <dt>inport_set_key</dt>
+        <dd>
+          An optional tag for a flow whose actions assign a decimal port key
+          to <code>__inport</code>.  The value is the assigned
+          <ref table="Port_Binding" column="tunnel_key"/>.
+        </dd>
+        <dt>outport_set_key</dt>
+        <dd>
+          An optional tag for a flow whose actions assign a decimal port key
+          to <code>__outport</code>.  The value is the assigned
+          <ref table="Port_Binding" column="tunnel_key"/>.
+        </dd>
       </dl>
     </column>
 

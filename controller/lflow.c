@@ -229,6 +229,18 @@ is_chassis_resident_cb(const void *c_aux_, const char *port_name)
 }
 
 static bool
+lport_key_is_local(const struct lflow_ctx_in *l_ctx_in,
+                   const struct uuid *lflow_uuid, const char *key)
+{
+    if (!sset_contains(l_ctx_in->related_lport_ids, key)) {
+        VLOG_DBG("lflow "UUID_FMT" port %s in match is not local, skip",
+                 UUID_ARGS(lflow_uuid), key);
+        return false;
+    }
+    return true;
+}
+
+static bool
 lport_id_is_local(const struct lflow_ctx_in *l_ctx_in,
                   const struct uuid *lflow_uuid,
                   int64_t dp_id, int64_t port_id)
@@ -238,15 +250,55 @@ lport_id_is_local(const struct lflow_ctx_in *l_ctx_in,
         return true;
     }
 
-    char buf[16];
-    get_unique_lport_key(dp_id, port_id, buf, sizeof(buf));
+    char key[16];
+    get_unique_lport_key(dp_id, port_id, key, sizeof key);
+    return lport_key_is_local(l_ctx_in, lflow_uuid, key);
+}
 
-    if (!sset_contains(l_ctx_in->related_lport_ids, buf)) {
-        VLOG_DBG("lflow "UUID_FMT" port %s in match is not local, skip",
-                 UUID_ARGS(lflow_uuid), buf);
-        return false;
+/* Track the port key (if present) and check its locality. */
+static bool
+lflow_track_port_key(const struct sbrec_logical_flow *lflow,
+                     const struct local_datapath *ldp, const char *tag,
+                     bool check_locality,
+                     const struct lflow_ctx_in *l_ctx_in,
+                     struct lflow_ctx_out *l_ctx_out)
+{
+    unsigned int port_key = smap_get_uint(&lflow->tags, tag, 0);
+    if (!port_key) {
+        return true;
+    }
+
+    char key[32];
+    get_unique_lport_key(ldp->datapath->tunnel_key, port_key, key, sizeof key);
+    objdep_mgr_add(l_ctx_out->lflow_deps_mgr, OBJDEP_TYPE_PORTBINDING_KEY,
+                   key, &lflow->header_.uuid);
+
+    if (check_locality) {
+        return lport_key_is_local(l_ctx_in, &lflow->header_.uuid, key);
     }
     return true;
+}
+
+/* Track the lflow's tags:inport_key and tags:outport_key to reprocess the
+ * lflow when the corresponding port bindings change.
+ *
+ * Returns false if any of the tags is present and is not a local switch
+ * port.  Returns true otherwise.
+ */
+static bool
+lflow_track_in_out_port_keys(const struct sbrec_logical_flow *lflow,
+                             const struct local_datapath *ldp,
+                             bool check_locality, bool ingress,
+                             const struct lflow_ctx_in *l_ctx_in,
+                             struct lflow_ctx_out *l_ctx_out)
+{
+    bool inport_ok = lflow_track_port_key(lflow, ldp, "inport_key",
+                                          check_locality && ingress,
+                                          l_ctx_in, l_ctx_out);
+    bool outport_ok = lflow_track_port_key(lflow, ldp, "outport_key",
+                                           check_locality && !ingress,
+                                           l_ctx_in, l_ctx_out);
+    return inport_ok && outport_ok;
 }
 
 /* Adds the logical flows from the Logical_Flow table to flow tables. */
@@ -418,9 +470,8 @@ lflow_parse_actions(const struct sbrec_logical_flow *lflow,
  *   parsing.
  * - It doesn't check or touch lflow-cache, because lflow-cache is disabled
  *   when address-sets/port-groups are used.
- * - It doesn't check non-local lports because it should have been checked
- *   when the lflow is initially parsed, and if it is non-local and skipped
- *   then it wouldn't have the address set parsed and referenced.
+ * - It checks the port key tags for each datapath.  A grouped flow can
+ *   reference an address set on one datapath while skipping another.
  *
  * Because of these differences, it is just cleaner to keep it as a separate
  * function. */
@@ -443,8 +494,11 @@ consider_lflow_for_added_as_ips__(
         return true;
     }
 
-    /* Determine translation of logical table IDs to physical table IDs. */
     bool ingress = !strcmp(lflow->pipeline, "ingress");
+    if (!lflow_track_in_out_port_keys(lflow, ldp, ldp->is_switch, ingress,
+                                      l_ctx_in, l_ctx_out)) {
+        return true;
+    }
 
     /* Determine translation of logical table IDs to physical table IDs. */
     uint8_t first_ptable = (ingress
@@ -1108,8 +1162,11 @@ consider_logical_flow__(const struct sbrec_logical_flow *lflow,
         }
     }
 
-    /* Determine translation of logical table IDs to physical table IDs. */
     bool ingress = !strcmp(lflow->pipeline, "ingress");
+    if (!lflow_track_in_out_port_keys(lflow, ldp, ldp->is_switch, ingress,
+                                      l_ctx_in, l_ctx_out)) {
+        return;
+    }
 
     /* Determine translation of logical table IDs to physical table IDs. */
     uint8_t first_ptable = (ingress
@@ -2178,13 +2235,11 @@ lflow_add_flows_for_datapath(const struct sbrec_datapath_binding *dp,
     return handled;
 }
 
-/* Handles a port-binding change that is possibly related to a lport's
- * residence status on this chassis. */
-bool
-lflow_handle_flows_for_lport(const struct sbrec_port_binding *pb,
-                             struct lflow_ctx_in *l_ctx_in,
-                             struct lflow_ctx_out *l_ctx_out,
-                             bool deleted)
+/* Reprocess logical flows that refer to the binding by name or by key. */
+static bool
+lflow_handle_port_binding_refs(const struct sbrec_port_binding *pb,
+                               struct lflow_ctx_in *l_ctx_in,
+                               struct lflow_ctx_out *l_ctx_out)
 {
     bool changed;
 
@@ -2194,6 +2249,28 @@ lflow_handle_flows_for_lport(const struct sbrec_port_binding *pb,
                                   lflow_handle_changed_ref,
                                   l_ctx_out->objs_processed,
                                   l_ctx_in, l_ctx_out, &changed)) {
+        return false;
+    }
+
+    char key[16];
+    get_unique_lport_key(pb->datapath->tunnel_key, pb->tunnel_key,
+                         key, sizeof key);
+    return objdep_mgr_handle_change(l_ctx_out->lflow_deps_mgr,
+                                    OBJDEP_TYPE_PORTBINDING_KEY, key,
+                                    lflow_handle_changed_ref,
+                                    l_ctx_out->objs_processed,
+                                    l_ctx_in, l_ctx_out, &changed);
+}
+
+/* Handles a port-binding change that is possibly related to a lport's
+ * residence status on this chassis. */
+bool
+lflow_handle_flows_for_lport(const struct sbrec_port_binding *pb,
+                             struct lflow_ctx_in *l_ctx_in,
+                             struct lflow_ctx_out *l_ctx_out,
+                             bool deleted)
+{
+    if (!lflow_handle_port_binding_refs(pb, l_ctx_in, l_ctx_out)) {
         return false;
     }
 
@@ -2230,26 +2307,18 @@ bool
 lflow_handle_changed_port_bindings(struct lflow_ctx_in *l_ctx_in,
                                    struct lflow_ctx_out *l_ctx_out)
 {
-    bool ret = true;
-    bool changed;
     const struct sbrec_port_binding *pb;
     SBREC_PORT_BINDING_TABLE_FOR_EACH_TRACKED (pb,
                                                l_ctx_in->port_binding_table) {
-        if (!sbrec_port_binding_is_new(pb)
-            && !sbrec_port_binding_is_deleted(pb)) {
+        if (!sbrec_port_binding_is_deleted(pb) &&
+            !sbrec_port_binding_is_new(pb)) {
             continue;
         }
-        if (!objdep_mgr_handle_change(l_ctx_out->lflow_deps_mgr,
-                                      OBJDEP_TYPE_PORTBINDING,
-                                      pb->logical_port,
-                                      lflow_handle_changed_ref,
-                                      l_ctx_out->objs_processed,
-                                      l_ctx_in, l_ctx_out, &changed)) {
-            ret = false;
-            break;
+        if (!lflow_handle_port_binding_refs(pb, l_ctx_in, l_ctx_out)) {
+            return false;
         }
     }
-    return ret;
+    return true;
 }
 
 bool

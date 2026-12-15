@@ -44,6 +44,8 @@ lib_libovn_la_SOURCES = \
 	lib/ovn-util.c \
 	lib/ovn-util.h \
 	lib/logical-fields.c \
+	lib/logical-flow-tags.c \
+	lib/logical-flow-tags.h \
 	lib/inc-proc-eng.c \
 	lib/inc-proc-eng.h \
 	lib/lb.c \
