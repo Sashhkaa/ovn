@@ -38,6 +38,7 @@
 #include "ovn/logical-fields.h"
 #include "lib/acl-log.h"
 #include "lib/ovn-l7.h"
+#include "lib/logical-flow-tags.h"
 #include "lib/ovn-sb-idl.h"
 #include "lib/ovn-util.h"
 #include "ovsdb-idl.h"
@@ -440,6 +441,7 @@ struct ovntrace_datapath {
 };
 
 struct ovntrace_port {
+    struct hmap_node key_node; /* In ports_by_key. */
     struct ovntrace_datapath *dp;
     struct uuid uuid;
     char *name;
@@ -472,6 +474,7 @@ struct ovntrace_flow {
     char *stage_name;
     char *source;
     int priority;
+    struct ovn_lflow_tags tags;
     char *match_s;
     struct expr *match;
     struct ovnact *ovnacts;
@@ -508,6 +511,9 @@ static struct hmap datapaths;
 
 /* Every ovntrace_port, by name. */
 static struct shash ports;
+
+/* Every ovntrace_port, by datapath and tunnel key. */
+static struct hmap ports_by_key;
 
 /* Symbol table for expressions and actions. */
 static struct shash symtab;
@@ -580,9 +586,9 @@ static const struct ovntrace_port *
 ovntrace_port_find_by_key(const struct ovntrace_datapath *dp,
                           uint16_t tunnel_key)
 {
-    const struct shash_node *node;
-    SHASH_FOR_EACH (node, &ports) {
-        const struct ovntrace_port *port = node->data;
+    const struct ovntrace_port *port;
+    HMAP_FOR_EACH_WITH_HASH (port, key_node, hash_pointer(dp, tunnel_key),
+                            &ports_by_key) {
         if (port->dp == dp && port->tunnel_key == tunnel_key) {
             return port;
         }
@@ -733,6 +739,7 @@ static void
 read_ports(void)
 {
     shash_init(&ports);
+    hmap_init(&ports_by_key);
     const struct sbrec_port_binding *sbpb;
     SBREC_PORT_BINDING_FOR_EACH (sbpb, ovnsb_idl) {
         const char *port_name = sbpb->logical_port;
@@ -754,6 +761,8 @@ read_ports(void)
         port->name = xstrdup(port_name);
         port->type = xstrdup(sbpb->type);
         port->tunnel_key = sbpb->tunnel_key;
+        hmap_insert(&ports_by_key, &port->key_node,
+                    hash_pointer(dp, port->tunnel_key));
 
         port->name2 = nullable_xstrdup(smap_get(&sbpb->external_ids, "name"));
         port->friendly_name = (!use_friendly_names ? xstrdup(port->name)
@@ -974,6 +983,23 @@ ovntrace_make_names_friendly(const char *in)
     return ds_steal_cstr(&out);
 }
 
+/* Resolve a numeric operand in the datapath being traced. */
+static const char *
+ovntrace_port_name_for_display(const void *aux, uint32_t key)
+{
+    const struct ovntrace_datapath *dp = aux;
+    const struct ovntrace_port *port = key <= UINT16_MAX
+                                     ? ovntrace_port_find_by_key(dp, key)
+                                     : NULL;
+    if (!port || !strcmp(port->name, "none")) {
+        return NULL;
+    }
+
+    /* Both the empty string and "none" designate key zero. */
+    const char *name = port->friendly_name;
+    return name[0] && strcmp(name, "none") ? name : NULL;
+}
+
 static void
 parse_lflow_for_datapath(const struct sbrec_logical_flow *sblf,
                         const struct sbrec_datapath_binding *sbdb)
@@ -1070,6 +1096,7 @@ parse_lflow_for_datapath(const struct sbrec_logical_flow *sblf,
         flow->match = match;
         flow->ovnacts_len = ovnacts.size;
         flow->ovnacts = ofpbuf_steal_data(&ovnacts);
+        flow->tags = ovn_lflow_tags_init(&sblf->tags);
 
         vector_push(&dp->flows, &flow);
 }
@@ -1642,10 +1669,17 @@ trace__(const struct ovntrace_datapath *dp, struct flow *uflow,
         uint8_t table_id, enum ovnact_pipeline pipeline,
         struct ovs_list *super);
 
+/* Context shared by the actions and nested actions of the selected flow. */
+struct ovntrace_action_context {
+    const struct ovntrace_datapath *dp; /* Datapath being traced. */
+    uint8_t table_id;                  /* Table containing the flow. */
+    enum ovnact_pipeline pipeline;     /* Pipeline containing the flow. */
+    const struct ovn_lflow_tags *tags;
+};
+
 static void
 trace_actions(const struct ovnact *ovnacts, size_t ovnacts_len,
-              const struct ovntrace_datapath *dp, struct flow *uflow,
-              uint8_t table_id, enum ovnact_pipeline pipeline,
+              const struct ovntrace_action_context *ctx, struct flow *uflow,
               struct ovs_list *super);
 static void
 execute_output(const struct ovntrace_datapath *dp, struct flow *uflow,
@@ -1766,23 +1800,22 @@ execute_output(const struct ovntrace_datapath *dp, struct flow *uflow,
 }
 
 static void
-execute_clone(const struct ovnact_nest *on, const struct ovntrace_datapath *dp,
-              const struct flow *uflow, uint8_t table_id,
-              enum ovnact_pipeline pipeline, struct ovs_list *super)
+execute_clone(const struct ovnact_nest *on,
+              const struct ovntrace_action_context *ctx,
+              const struct flow *uflow, struct ovs_list *super)
 {
     struct flow cloned_flow = *uflow;
 
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "clone");
 
-    trace_actions(on->nested, on->nested_len, dp, &cloned_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &cloned_flow, &node->subs);
 }
 
 static void
-execute_arp(const struct ovnact_nest *on, const struct ovntrace_datapath *dp,
-            const struct flow *uflow, uint8_t table_id,
-            enum ovnact_pipeline pipeline, struct ovs_list *super)
+execute_arp(const struct ovnact_nest *on,
+            const struct ovntrace_action_context *ctx,
+            const struct flow *uflow, struct ovs_list *super)
 {
     struct flow arp_flow = *uflow;
 
@@ -1803,14 +1836,13 @@ execute_arp(const struct ovnact_nest *on, const struct ovntrace_datapath *dp,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "arp");
 
-    trace_actions(on->nested, on->nested_len, dp, &arp_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &arp_flow, &node->subs);
 }
 
 static void
-execute_nd_na(const struct ovnact_nest *on, const struct ovntrace_datapath *dp,
-              const struct flow *uflow, uint8_t table_id,
-              enum ovnact_pipeline pipeline, struct ovs_list *super)
+execute_nd_na(const struct ovnact_nest *on,
+              const struct ovntrace_action_context *ctx,
+              const struct flow *uflow, struct ovs_list *super)
 {
     struct flow na_flow = *uflow;
 
@@ -1826,14 +1858,13 @@ execute_nd_na(const struct ovnact_nest *on, const struct ovntrace_datapath *dp,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "nd_na");
 
-    trace_actions(on->nested, on->nested_len, dp, &na_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &na_flow, &node->subs);
 }
 
 static void
-execute_nd_ns(const struct ovnact_nest *on, const struct ovntrace_datapath *dp,
-              const struct flow *uflow, uint8_t table_id,
-              enum ovnact_pipeline pipeline, struct ovs_list *super)
+execute_nd_ns(const struct ovnact_nest *on,
+              const struct ovntrace_action_context *ctx,
+              const struct flow *uflow, struct ovs_list *super)
 {
     struct flow na_flow = *uflow;
 
@@ -1851,15 +1882,13 @@ execute_nd_ns(const struct ovnact_nest *on, const struct ovntrace_datapath *dp,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "nd_ns");
 
-    trace_actions(on->nested, on->nested_len, dp, &na_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &na_flow, &node->subs);
 }
 
 static void
 execute_icmp4(const struct ovnact_nest *on,
-              const struct ovntrace_datapath *dp,
-              const struct flow *uflow, uint8_t table_id, bool loopback,
-              enum ovnact_pipeline pipeline, struct ovs_list *super)
+              const struct ovntrace_action_context *ctx,
+              const struct flow *uflow, bool loopback, struct ovs_list *super)
 {
     struct flow icmp4_flow = *uflow;
 
@@ -1887,15 +1916,13 @@ execute_icmp4(const struct ovnact_nest *on,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "icmp4");
 
-    trace_actions(on->nested, on->nested_len, dp, &icmp4_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &icmp4_flow, &node->subs);
 }
 
 static void
 execute_icmp6(const struct ovnact_nest *on,
-              const struct ovntrace_datapath *dp,
-              const struct flow *uflow, uint8_t table_id, bool loopback,
-              enum ovnact_pipeline pipeline, struct ovs_list *super)
+              const struct ovntrace_action_context *ctx,
+              const struct flow *uflow, bool loopback, struct ovs_list *super)
 {
     struct flow icmp6_flow = *uflow;
 
@@ -1923,15 +1950,13 @@ execute_icmp6(const struct ovnact_nest *on,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "icmp6");
 
-    trace_actions(on->nested, on->nested_len, dp, &icmp6_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &icmp6_flow, &node->subs);
 }
 
 static void
 execute_tcp4_reset(const struct ovnact_nest *on,
-                   const struct ovntrace_datapath *dp,
-                   const struct flow *uflow, uint8_t table_id,
-                   bool loopback, enum ovnact_pipeline pipeline,
+                   const struct ovntrace_action_context *ctx,
+                   const struct flow *uflow, bool loopback,
                    struct ovs_list *super)
 {
     struct flow tcp_flow = *uflow;
@@ -1957,15 +1982,13 @@ execute_tcp4_reset(const struct ovnact_nest *on,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "tcp_reset");
 
-    trace_actions(on->nested, on->nested_len, dp, &tcp_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &tcp_flow, &node->subs);
 }
 
 static void
 execute_tcp6_reset(const struct ovnact_nest *on,
-                   const struct ovntrace_datapath *dp,
-                   const struct flow *uflow, uint8_t table_id,
-                   bool loopback, enum ovnact_pipeline pipeline,
+                   const struct ovntrace_action_context *ctx,
+                   const struct flow *uflow, bool loopback,
                    struct ovs_list *super)
 {
     struct flow tcp_flow = *uflow;
@@ -1991,15 +2014,13 @@ execute_tcp6_reset(const struct ovnact_nest *on,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "tcp_reset");
 
-    trace_actions(on->nested, on->nested_len, dp, &tcp_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &tcp_flow, &node->subs);
 }
 
 static void
 execute_tcp_reset(const struct ovnact_nest *on,
-                  const struct ovntrace_datapath *dp,
-                  const struct flow *uflow, uint8_t table_id,
-                  bool loopback, enum ovnact_pipeline pipeline,
+                  const struct ovntrace_action_context *ctx,
+                  const struct flow *uflow, bool loopback,
                   struct ovs_list *super)
 {
     struct flow tcp_flow = *uflow;
@@ -2008,17 +2029,16 @@ execute_tcp_reset(const struct ovnact_nest *on,
     }
 
     if (get_dl_type(uflow) == htons(ETH_TYPE_IP)) {
-        execute_tcp4_reset(on, dp, uflow, table_id, loopback, pipeline, super);
+        execute_tcp4_reset(on, ctx, uflow, loopback, super);
     } else {
-        execute_tcp6_reset(on, dp, uflow, table_id, loopback, pipeline, super);
+        execute_tcp6_reset(on, ctx, uflow, loopback, super);
     }
 }
 
 static void
 execute_sctp4_abort(const struct ovnact_nest *on,
-                    const struct ovntrace_datapath *dp,
-                    const struct flow *uflow, uint8_t table_id,
-                    bool loopback, enum ovnact_pipeline pipeline,
+                    const struct ovntrace_action_context *ctx,
+                    const struct flow *uflow, bool loopback,
                     struct ovs_list *super)
 {
     struct flow sctp_flow = *uflow;
@@ -2044,15 +2064,13 @@ execute_sctp4_abort(const struct ovnact_nest *on,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "sctp_abort");
 
-    trace_actions(on->nested, on->nested_len, dp, &sctp_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &sctp_flow, &node->subs);
 }
 
 static void
 execute_sctp6_abort(const struct ovnact_nest *on,
-                    const struct ovntrace_datapath *dp,
-                    const struct flow *uflow, uint8_t table_id,
-                    bool loopback, enum ovnact_pipeline pipeline,
+                    const struct ovntrace_action_context *ctx,
+                    const struct flow *uflow, bool loopback,
                     struct ovs_list *super)
 {
     struct flow sctp_flow = *uflow;
@@ -2078,15 +2096,13 @@ execute_sctp6_abort(const struct ovnact_nest *on,
     struct ovntrace_node *node = ovntrace_node_append(
         super, OVNTRACE_NODE_TRANSFORMATION, "sctp_abort");
 
-    trace_actions(on->nested, on->nested_len, dp, &sctp_flow,
-                  table_id, pipeline, &node->subs);
+    trace_actions(on->nested, on->nested_len, ctx, &sctp_flow, &node->subs);
 }
 
 static void
 execute_sctp_abort(const struct ovnact_nest *on,
-                   const struct ovntrace_datapath *dp,
-                   const struct flow *uflow, uint8_t table_id,
-                   bool loopback, enum ovnact_pipeline pipeline,
+                   const struct ovntrace_action_context *ctx,
+                   const struct flow *uflow, bool loopback,
                    struct ovs_list *super)
 {
     struct flow sctp_flow = *uflow;
@@ -2095,30 +2111,27 @@ execute_sctp_abort(const struct ovnact_nest *on,
     }
 
     if (get_dl_type(uflow) == htons(ETH_TYPE_IP)) {
-        execute_sctp4_abort(on, dp, uflow, table_id, loopback,
-                            pipeline, super);
+        execute_sctp4_abort(on, ctx, uflow, loopback, super);
     } else {
-        execute_sctp6_abort(on, dp, uflow, table_id, loopback,
-                            pipeline, super);
+        execute_sctp6_abort(on, ctx, uflow, loopback, super);
     }
 }
 
 
 static void
 execute_reject(const struct ovnact_nest *on,
-               const struct ovntrace_datapath *dp,
-               const struct flow *uflow, uint8_t table_id,
-               enum ovnact_pipeline pipeline, struct ovs_list *super)
+               const struct ovntrace_action_context *ctx,
+               const struct flow *uflow, struct ovs_list *super)
 {
     if (uflow->nw_proto == IPPROTO_TCP) {
-        execute_tcp_reset(on, dp, uflow, table_id, true, pipeline, super);
+        execute_tcp_reset(on, ctx, uflow, true, super);
     } else if (uflow->nw_proto == IPPROTO_SCTP) {
-        execute_sctp_abort(on, dp, uflow, table_id, true, pipeline, super);
+        execute_sctp_abort(on, ctx, uflow, true, super);
     } else {
         if (get_dl_type(uflow) == htons(ETH_TYPE_IP)) {
-            execute_icmp4(on, dp, uflow, table_id, true, pipeline, super);
+            execute_icmp4(on, ctx, uflow, true, super);
         } else {
-            execute_icmp6(on, dp, uflow, table_id, true, pipeline, super);
+            execute_icmp6(on, ctx, uflow, true, super);
         }
     }
 }
@@ -3286,8 +3299,7 @@ execute_mirror(const struct ovnact_mirror *mirror,
 
 static void
 trace_actions(const struct ovnact *ovnacts, size_t ovnacts_len,
-              const struct ovntrace_datapath *dp, struct flow *uflow,
-              uint8_t table_id, enum ovnact_pipeline pipeline,
+              const struct ovntrace_action_context *ctx, struct flow *uflow,
               struct ovs_list *super)
 {
     if (!ovnacts_len) {
@@ -3295,6 +3307,8 @@ trace_actions(const struct ovnact *ovnacts, size_t ovnacts_len,
         return;
     }
 
+    const struct ovntrace_datapath *dp = ctx->dp;
+    enum ovnact_pipeline pipeline = ctx->pipeline;
     struct ofpbuf stack;
     ofpbuf_init(&stack, 0);
     struct ds s = DS_EMPTY_INITIALIZER;
@@ -3303,7 +3317,13 @@ trace_actions(const struct ovnact *ovnacts, size_t ovnacts_len,
         ds_clear(&s);
         ovnacts_format(a, OVNACT_ALIGN(a->len), &s);
         char *friendly = ovntrace_make_names_friendly(ds_cstr(&s));
-        ovntrace_node_append(super, OVNTRACE_NODE_ACTION, "%s", friendly);
+        ds_clear(&s);
+        struct ovn_lflow_port_key_spans spans =
+            ovn_lflow_tags_find_port_key_spans(friendly, true, ctx->tags);
+        ovn_lflow_tags_put_port_key_spans(&s, friendly, &spans,
+                                          ovntrace_port_name_for_display,
+                                          ctx->dp);
+        ovntrace_node_append(super, OVNTRACE_NODE_ACTION, "%s", ds_cstr(&s));
         free(friendly);
 
         switch (a->type) {
@@ -3408,24 +3428,20 @@ trace_actions(const struct ovnact *ovnacts, size_t ovnacts_len,
             break;
 
         case OVNACT_CLONE:
-            execute_clone(ovnact_get_CLONE(a), dp, uflow, table_id, pipeline,
-                          super);
+            execute_clone(ovnact_get_CLONE(a), ctx, uflow, super);
             break;
 
         case OVNACT_ARP:
-            execute_arp(ovnact_get_ARP(a), dp, uflow, table_id, pipeline,
-                        super);
+            execute_arp(ovnact_get_ARP(a), ctx, uflow, super);
             break;
 
         case OVNACT_ND_NA:
         case OVNACT_ND_NA_ROUTER:
-            execute_nd_na(ovnact_get_ND_NA(a), dp, uflow, table_id, pipeline,
-                          super);
+            execute_nd_na(ovnact_get_ND_NA(a), ctx, uflow, super);
             break;
 
         case OVNACT_ND_NS:
-            execute_nd_ns(ovnact_get_ND_NS(a), dp, uflow, table_id, pipeline,
-                          super);
+            execute_nd_ns(ovnact_get_ND_NS(a), ctx, uflow, super);
             break;
 
         case OVNACT_GET_ARP:
@@ -3511,23 +3527,19 @@ trace_actions(const struct ovnact *ovnacts, size_t ovnacts_len,
             break;
 
         case OVNACT_ICMP4:
-            execute_icmp4(ovnact_get_ICMP4(a), dp, uflow, table_id, false,
-                          pipeline, super);
+            execute_icmp4(ovnact_get_ICMP4(a), ctx, uflow, false, super);
             break;
 
         case OVNACT_ICMP4_ERROR:
-            execute_icmp4(ovnact_get_ICMP4_ERROR(a), dp, uflow, table_id,
-                          false, pipeline, super);
+            execute_icmp4(ovnact_get_ICMP4_ERROR(a), ctx, uflow, false, super);
             break;
 
         case OVNACT_ICMP6:
-            execute_icmp6(ovnact_get_ICMP6(a), dp, uflow, table_id, false,
-                          pipeline, super);
+            execute_icmp6(ovnact_get_ICMP6(a), ctx, uflow, false, super);
             break;
 
         case OVNACT_ICMP6_ERROR:
-            execute_icmp6(ovnact_get_ICMP6_ERROR(a), dp, uflow, table_id,
-                          false, pipeline, super);
+            execute_icmp6(ovnact_get_ICMP6_ERROR(a), ctx, uflow, false, super);
             break;
 
         case OVNACT_IGMP:
@@ -3535,13 +3547,13 @@ trace_actions(const struct ovnact *ovnacts, size_t ovnacts_len,
             break;
 
         case OVNACT_TCP_RESET:
-            execute_tcp_reset(ovnact_get_TCP_RESET(a), dp, uflow, table_id,
-                              false, pipeline, super);
+            execute_tcp_reset(ovnact_get_TCP_RESET(a), ctx, uflow,
+                              false, super);
             break;
 
         case OVNACT_SCTP_ABORT:
-            execute_sctp_abort(ovnact_get_SCTP_ABORT(a), dp, uflow, table_id,
-                               false, pipeline, super);
+            execute_sctp_abort(ovnact_get_SCTP_ABORT(a), ctx, uflow,
+                               false, super);
             break;
 
         case OVNACT_OVNFIELD_LOAD:
@@ -3549,8 +3561,7 @@ trace_actions(const struct ovnact *ovnacts, size_t ovnacts_len,
             break;
 
         case OVNACT_REJECT:
-            execute_reject(ovnact_get_REJECT(a), dp, uflow, table_id,
-                           pipeline, super);
+            execute_reject(ovnact_get_REJECT(a), ctx, uflow, super);
             break;
 
         case OVNACT_CHK_LB_HAIRPIN:
@@ -3737,8 +3748,13 @@ trace__(const struct ovntrace_datapath *dp, struct flow *uflow,
         } else if (f->source) {
             ds_put_format(&s, "(%s): ", f->source);
         }
-        ds_put_format(&s, "%s, priority %d, uuid %08x",
-                      f->match_s, f->priority, f->uuid.parts[0]);
+        struct ovn_lflow_port_key_spans spans =
+            ovn_lflow_tags_find_port_key_spans(f->match_s, false, &f->tags);
+        ovn_lflow_tags_put_port_key_spans(&s, f->match_s, &spans,
+                                          ovntrace_port_name_for_display,
+                                          dp);
+        ds_put_format(&s, ", priority %d, uuid %08x",
+                      f->priority, f->uuid.parts[0]);
     } else {
         char *stage_name = ovntrace_stage_name(dp, table_id, pipeline);
         ds_put_format(&s, "%s%sno match (implicit drop)",
@@ -3754,8 +3770,13 @@ trace__(const struct ovntrace_datapath *dp, struct flow *uflow,
         if (vconn) {
             trace_openflow(f, &node->subs);
         }
-        trace_actions(f->ovnacts, f->ovnacts_len, dp, uflow, table_id,
-                      pipeline, &node->subs);
+        const struct ovntrace_action_context ctx = {
+            .dp = dp,
+            .table_id = table_id,
+            .pipeline = pipeline,
+            .tags = &f->tags,
+        };
+        trace_actions(f->ovnacts, f->ovnacts_len, &ctx, uflow, &node->subs);
     }
 }
 

@@ -20,6 +20,7 @@
 #include <inttypes.h>
 #include <stdbool.h>
 
+struct ds;
 struct sbrec_logical_flow;
 struct smap;
 
@@ -97,6 +98,26 @@ uint32_t ovn_lflow_tags_key_get(const struct ovn_lflow_tags *,
 void ovn_lflow_tags_store(const struct ovn_lflow_tags *tags, struct smap *m);
 void ovn_lflow_tags_sync(const struct ovn_lflow_tags *,
                          const struct sbrec_logical_flow *);
+/* One tagged operand in the original match or action string. */
+struct ovn_lflow_port_key_span {
+    const char *start;  /* Start of the numeric port field name. */
+    uint32_t key;       /* Datapath-relative port key. */
+    uint8_t prefix_len; /* Bytes before the key literal. */
+    uint8_t len;        /* Bytes in the entire operand. */
+};
+
+/* Used for expanding raw port key matches/actions into human readable
+ * port names. */
+struct ovn_lflow_port_key_spans {
+    struct ovn_lflow_port_key_span spans[2]; /* Ordered by text position. */
+};
+
+struct ovn_lflow_port_key_spans ovn_lflow_tags_find_port_key_spans(
+    const char *text, bool is_text_action, const struct ovn_lflow_tags *);
+void ovn_lflow_tags_put_port_key_spans(
+    struct ds *, const char *text, const struct ovn_lflow_port_key_spans *,
+    const char *(*lookup_port_by_key)(const void *arg, uint32_t key),
+    const void *lookup_arg);
 bool ovn_lflow_tags_validate(const struct ovn_lflow_tags *);
 void ovn_lflow_tags_destroy(struct ovn_lflow_tags *);
 

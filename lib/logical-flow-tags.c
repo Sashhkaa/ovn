@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "openvswitch/dynamic-string.h"
+#include "openvswitch/json.h"
 #include "smap.h"
 #include "util.h"
 
@@ -126,6 +128,75 @@ ovn_lflow_tags_sync(const struct ovn_lflow_tags *tags,
             }
         }
     }
+}
+
+struct ovn_lflow_port_key_spans
+ovn_lflow_tags_find_port_key_spans(const char *text, bool is_text_action,
+                                   const struct ovn_lflow_tags *tags)
+{
+    const char *const fields[] = {"__inport", "__outport"};
+    const uint32_t keys[] = {
+        ovn_lflow_tags_key_get(tags, is_text_action
+                                     ? LFLOW_TAG_INPORT_SET_KEY
+                                     : LFLOW_TAG_INPORT_KEY),
+        ovn_lflow_tags_key_get(tags, is_text_action
+                                     ? LFLOW_TAG_OUTPORT_SET_KEY
+                                     : LFLOW_TAG_OUTPORT_KEY),
+    };
+    const char *op = is_text_action ? " = " : " == ";
+    struct ovn_lflow_port_key_spans result = {0};
+    size_t n = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+        if (!keys[i]) {
+            continue;
+        }
+
+        char needle[32];
+        size_t len = snprintf(needle, sizeof needle, "%s%s%"PRIu32,
+                              fields[i], op, keys[i]);
+        const char *start = strstr(text, needle);
+        if (start) {
+            result.spans[n++] = (struct ovn_lflow_port_key_span) {
+                .start = start,
+                .key = keys[i],
+                .prefix_len = strlen(fields[i]) + strlen(op),
+                .len = len,
+            };
+        }
+    }
+
+    if (n == 2 && result.spans[1].start < result.spans[0].start) {
+        struct ovn_lflow_port_key_span first = result.spans[0];
+        result.spans[0] = result.spans[1];
+        result.spans[1] = first;
+    }
+    return result;
+}
+
+/* Rewrite the tagged operands whose keys resolve in the current datapath. */
+void
+ovn_lflow_tags_put_port_key_spans(
+    struct ds *out, const char *text,
+    const struct ovn_lflow_port_key_spans *spans,
+    const char *(*lookup_port_by_key)(const void *arg, uint32_t key),
+    const void *lookup_arg)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(spans->spans); i++) {
+        const struct ovn_lflow_port_key_span *span = &spans->spans[i];
+        if (!span->start) {
+            break;
+        }
+
+        const char *name = lookup_port_by_key(lookup_arg, span->key);
+        if (name) {
+            ds_put_buffer(out, text, span->start - text);
+            ds_put_buffer(out, span->start + 2, span->prefix_len - 2);
+            json_string_escape(name, out);
+            text = span->start + span->len;
+        }
+    }
+    ds_put_cstr(out, text);
 }
 
 bool

@@ -390,7 +390,13 @@
     <h2>Logical Flow Commands</h2>
 
     <dl>
-      <dt>[<code>--uuid</code>] [<code>--ovs</code>[<code>=<var>remote</var>]</code>] [<code>--stats</code>] [<code>--vflows</code>] <code>lflow-list</code> [<var>logical-datapath</var>] [<var>lflow</var>...]</dt>
+      <dt>
+        [<code>--uuid</code>]
+        [<code>--ovs</code>[<code>=<var>remote</var>]</code>]
+        [<code>--stats</code>] [<code>--vflows</code>] [<code>--raw</code>]
+        <code>lflow-list</code>
+        [<var>logical-datapath</var>] [<var>lflow</var>...]
+      </dt>
 
       <dd>
         <p>
@@ -414,6 +420,11 @@
           If <code>--uuid</code> is specified, the output includes the first 32
           bits of each logical flow's UUID.  This makes it easier to find the
           OpenFlow flows that correspond to a given logical flow.
+        </p>
+
+        <p>
+          Use <code>--raw</code> to print the match and action strings as
+          stored in the Southbound database.
         </p>
 
         <p>
