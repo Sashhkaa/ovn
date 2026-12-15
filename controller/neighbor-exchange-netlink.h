@@ -62,6 +62,27 @@ int ne_nl_set_master(const char *slave, const char *master);
 int ne_nl_set_iface_mac_addr(const char *ifname, const struct eth_addr *mac);
 int ne_nl_delete_iface(const char *ifname);
 
+/* SVD link and bridge operations. */
+int ne_nl_create_svd_bridge(const char *ifname);
+int ne_nl_create_svd_vxlan(const char *ifname, const struct in6_addr *local_ip,
+                           uint16_t dst_port, int32_t link_ifindex,
+                           bool *vnifilter_enabled);
+int ne_nl_get_vnifilter(const char *ifname, bool *enabled);
+int ne_nl_create_vlan(const char *ifname, const char *parent, uint16_t vid);
+int ne_nl_set_bridge_port_options(const char *ifname);
+
+enum ne_nl_vlan_membership {
+    NE_VLAN_BRIDGE_SELF,
+    NE_VLAN_VXLAN_PORT,
+    NE_VLAN_DUMMY_PORT,
+};
+
+int ne_nl_update_vlan(const char *ifname, uint16_t vid,
+                      enum ne_nl_vlan_membership membership, bool add);
+int ne_nl_update_vlan_tunnel(const char *ifname, uint16_t vid, uint32_t vni,
+                             bool add);
+int ne_nl_update_vni(const char *ifname, uint32_t vni, bool add);
+
 int ne_nl_sync_neigh(uint8_t family, int32_t if_index,
                      enum neighbor_interface_type type,
                      const struct hmap *neighbors,
