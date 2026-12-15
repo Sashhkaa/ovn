@@ -1521,6 +1521,34 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Stateless NAT gateway redirect with external IP sets])
+AT_KEYWORDS([nat])
+ovn_start
+
+check ovn-sbctl chassis-add gw geneve 127.0.0.1
+check ovn-nbctl lr-add lr -- ls-add ext \
+  -- lrp-add lr lrp-ext 02:00:00:00:00:01 192.0.2.1/24 \
+  -- lsp-add-router-port ext ext-lr lrp-ext \
+  -- lrp-set-gateway-chassis lrp-ext gw
+
+check_uuid ovn-nbctl create Address_Set name=allowed addresses=203.0.113.1
+check_uuid ovn-nbctl create Address_Set name=exempted addresses=203.0.113.2
+check ovn-nbctl --stateless lr-nat-add lr dnat_and_snat 192.0.2.2 10.0.0.2
+check ovn-nbctl --stateless lr-nat-add lr dnat_and_snat 192.0.2.3 10.0.0.3
+check ovn-nbctl lr-nat-update-ext-ip lr dnat_and_snat 192.0.2.2 allowed
+check ovn-nbctl --wait=sb --is-exempted lr-nat-update-ext-ip \
+  lr dnat_and_snat 192.0.2.3 exempted
+
+AT_CHECK([ovn-sbctl lflow-list lr | grep 'lr_in_gw_redirect.*priority=75 ' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_gw_redirect  ), priority=75   , match=(outport == "lrp-ext" && ip4.src == $allowed), action=(outport = "cr-lrp-ext"; next;)
+  table=??(lr_in_gw_redirect  ), priority=75   , match=(outport == "lrp-ext" && ip4.src == $exempted), action=(drop;)
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([check Load balancer health check and Service Monitor sync])
 ovn_start
 check ovn-nbctl lb-add lb1 10.0.0.10:80 10.0.0.3:80,20.0.0.3:80

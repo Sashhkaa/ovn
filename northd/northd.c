@@ -16768,6 +16768,11 @@ build_lr_gateway_redirect_flows_for_nats(
             continue;
         }
 
+        ds_clear(match);
+        ds_put_format(match, "outport == %s", dgp->json_key);
+        ds_clear(actions);
+        ds_put_format(actions, "outport = %s; next;", dgp->cr_port->json_key);
+
         bool add_def_flow = true;
 
         for (int j = 0; j < lrnat_rec->n_nat_entries; j++) {
