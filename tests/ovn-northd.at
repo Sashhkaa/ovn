@@ -3904,6 +3904,89 @@ OVN_CLEANUP_NORTHD
 AT_CLEANUP
 ])
 
+OVN_FOR_EACH_NORTHD_NO_HV_PARALLELIZATION([
+AT_SETUP([Logical flow datapath groups for port keys])
+ovn_start
+
+dnl Align port keys and addresses by role across the two topologies.
+for i in 1 2; do
+    check ovn-nbctl lr-add lr$i \
+        -- ls-add left$i \
+        -- ls-add right$i \
+        -- lrp-add lr$i lr$i-left 00:00:00:00:01:01 192.0.2.1/24 \
+        -- set Logical_Router_Port lr$i-left options:requested-tnl-key=50 \
+        -- lrp-add lr$i lr$i-right 00:00:00:00:02:01 198.51.100.1/24 \
+        -- set Logical_Router_Port lr$i-right options:requested-tnl-key=60 \
+        -- lsp-add-router-port left$i left$i-lr lr$i-left \
+        -- set Logical_Switch_Port left$i-lr options:requested-tnl-key=10 \
+        -- lsp-add-router-port right$i right$i-lr lr$i-right \
+        -- set Logical_Switch_Port right$i-lr options:requested-tnl-key=30 \
+        -- lsp-add left$i left$i-host \
+        -- set Logical_Switch_Port left$i-host enabled=false \
+            options:requested-tnl-key=20 \
+        -- lsp-add right$i right$i-host \
+        -- lsp-set-addresses right$i-host "00:00:00:00:02:02 198.51.100.2" \
+        -- set Logical_Switch_Port right$i-host options:requested-tnl-key=40
+done
+check ovn-nbctl --wait=sb sync
+
+for i in 1 2; do
+    check_column 20 Port_Binding tunnel_key logical_port=left$i-host
+    check_column 40 Port_Binding tunnel_key logical_port=right$i-host
+    check_column 50 Port_Binding tunnel_key logical_port=lr$i-left
+done
+
+for dp in left lr right; do
+    dp1=$(fetch_column Datapath_Binding _uuid external_ids:name="$dp"1)
+    dp2=$(fetch_column Datapath_Binding _uuid external_ids:name="$dp"2)
+    check test -n "$dp1"
+    check test -n "$dp2"
+    printf '%s\n' "$dp1" "$dp2" | sort > "$dp-dps"
+done
+
+check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_check_port_sec \
+    priority=100 'match="__inport == 20"'
+group=$(fetch_column Logical_Flow logical_dp_group \
+    external_ids:stage-name=ls_in_check_port_sec priority=100 \
+    'match="__inport == 20"' tags:inport_key=20)
+AT_CHECK([ovn-sbctl --bare --columns=datapaths list Logical_DP_Group "$group" | \
+    tr ' ' '\n' | sort | diff -u left-dps -])
+
+check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_l2_unknown \
+    priority=50 'match="__outport == 20"'
+group=$(fetch_column Logical_Flow logical_dp_group \
+    external_ids:stage-name=ls_in_l2_unknown priority=50 \
+    'match="__outport == 20"' tags:outport_key=20)
+AT_CHECK([ovn-sbctl --bare --columns=datapaths list Logical_DP_Group "$group" | \
+    tr ' ' '\n' | sort | diff -u left-dps -])
+
+ttl_match='__inport == 50 && ip4 && ip4.src == 192.0.2.0/24'
+ttl_match="$ttl_match && ip.ttl == {0, 1} && !ip.later_frag"
+check_row_count Logical_Flow 1 external_ids:stage-name=lr_in_ip_input \
+    priority=31 "match=\"$ttl_match\""
+flow=$(fetch_column Logical_Flow _uuid external_ids:stage-name=lr_in_ip_input \
+    priority=31 "match=\"$ttl_match\"" tags:inport_key=50 \
+    tags:outport_set_key=50)
+AT_CHECK([ovn-sbctl get Logical_Flow "$flow" actions | \
+    grep -qF '__outport = 50;'])
+group=$(ovn-sbctl get Logical_Flow "$flow" logical_dp_group)
+AT_CHECK([ovn-sbctl --bare --columns=datapaths list Logical_DP_Group "$group" | \
+    tr ' ' '\n' | sort | diff -u lr-dps -])
+
+check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_l2_lkup \
+    priority=50 'match="eth.dst == 00:00:00:00:02:02"' \
+    'actions="__outport = 40; output;"'
+group=$(fetch_column Logical_Flow logical_dp_group \
+    external_ids:stage-name=ls_in_l2_lkup priority=50 \
+    'match="eth.dst == 00:00:00:00:02:02"' \
+    'actions="__outport = 40; output;"' tags:outport_set_key=40)
+AT_CHECK([ovn-sbctl --bare --columns=datapaths list Logical_DP_Group "$group" | \
+    tr ' ' '\n' | sort | diff -u right-dps -])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
 OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([NB to SB load balancer sync])
 ovn_start
