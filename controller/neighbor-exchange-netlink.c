@@ -16,6 +16,8 @@
 #include <config.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <netinet/in.h>
+#include <linux/if_bridge.h>
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
 #include <linux/rtnetlink.h>
@@ -600,27 +602,83 @@ ne_nl_create_lo(const char *ifname)
     return nl_create_device(ifname, "dummy");
 }
 
-int
-ne_nl_create_vxlan(const char *ifname, uint32_t vni,
-                   const struct in6_addr *local_ip, uint16_t dst_port,
-                   int32_t link_ifindex)
+struct ne_nl_link_offsets {
+    size_t linkinfo;
+    size_t data;
+};
+
+static struct ne_nl_link_offsets
+ne_nl_start_link(struct ofpbuf *request, const char *name, const char *kind,
+                 int32_t parent)
 {
-    int err = 0;
-    struct ifinfomsg *ifinfo;
-    struct ofpbuf request;
-    ofpbuf_init(&request, 0);
-
-    nl_msg_put_nlmsghdr(&request, 0, RTM_NEWLINK,
+    ofpbuf_init(request, 0);
+    nl_msg_put_nlmsghdr(request, 0, RTM_NEWLINK,
                         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
-    ifinfo = ofpbuf_put_zeros(&request, sizeof *ifinfo);
-    nl_msg_put_string(&request, IFLA_IFNAME, ifname);
+    struct ifinfomsg *ifi = ofpbuf_put_zeros(request, sizeof *ifi);
+    ifi->ifi_change = ifi->ifi_flags = IFF_UP;
+    nl_msg_put_string(request, IFLA_IFNAME, name);
+    if (parent > 0) {
+        nl_msg_put_u32(request, IFLA_LINK, parent);
+    }
 
-    ifinfo->ifi_change = ifinfo->ifi_flags = IFF_UP;
-    size_t linkinfo_off = nl_msg_start_nested(&request, IFLA_LINKINFO);
-    nl_msg_put_string(&request, IFLA_INFO_KIND, "vxlan");
-    size_t infodata_off = nl_msg_start_nested(&request, IFLA_INFO_DATA);
+    struct ne_nl_link_offsets offsets;
+    offsets.linkinfo = nl_msg_start_nested(request, IFLA_LINKINFO);
+    nl_msg_put_string(request, IFLA_INFO_KIND, kind);
+    offsets.data = nl_msg_start_nested(request, IFLA_INFO_DATA);
+    return offsets;
+}
 
-    nl_msg_put_u32(&request, IFLA_VXLAN_ID, vni);
+int
+ne_nl_create_svd_bridge(const char *ifname)
+{
+    struct ofpbuf request;
+    struct ne_nl_link_offsets offsets =
+        ne_nl_start_link(&request, ifname, "bridge", 0);
+    nl_msg_put_u8(&request, IFLA_BR_VLAN_FILTERING, 1);
+    nl_msg_put_u16(&request, IFLA_BR_VLAN_DEFAULT_PVID, 0);
+    nl_msg_end_nested(&request, offsets.data);
+    nl_msg_end_nested(&request, offsets.linkinfo);
+
+    int err = nl_transact(NETLINK_ROUTE, &request, NULL);
+    ofpbuf_uninit(&request);
+    return err;
+}
+
+int
+ne_nl_create_vlan(const char *ifname, const char *parent, uint16_t vid)
+{
+    if (!vid || vid >= VLAN_VID_MASK) {
+        return EINVAL;
+    }
+    int32_t index = nl_ifindex_get(parent);
+    if (!index) {
+        return ENODEV;
+    }
+    struct ofpbuf request;
+    struct ne_nl_link_offsets offsets =
+        ne_nl_start_link(&request, ifname, "vlan", index);
+    nl_msg_put_u16(&request, IFLA_VLAN_ID, vid);
+    nl_msg_end_nested(&request, offsets.data);
+    nl_msg_end_nested(&request, offsets.linkinfo);
+
+    int err = nl_transact(NETLINK_ROUTE, &request, NULL);
+    ofpbuf_uninit(&request);
+    return err;
+}
+
+static int
+ne_nl_create_vxlan__(const char *ifname, const uint32_t *vni,
+                     const struct in6_addr *local_ip, uint16_t dst_port,
+                     int32_t link_ifindex)
+{
+    struct ofpbuf request;
+    struct ne_nl_link_offsets offsets =
+        ne_nl_start_link(&request, ifname, "vxlan", 0);
+    if (vni) {
+        nl_msg_put_u32(&request, IFLA_VXLAN_ID, *vni);
+    } else {
+        nl_msg_put_u8(&request, IFLA_VXLAN_COLLECT_METADATA, 1);
+    }
     if (link_ifindex > 0) {
         nl_msg_put_u32(&request, IFLA_VXLAN_LINK, link_ifindex);
     }
@@ -634,12 +692,29 @@ ne_nl_create_vxlan(const char *ifname, uint32_t vni,
         nl_msg_put_in6_addr(&request, IFLA_VXLAN_LOCAL6, local_ip);
     }
 
-    nl_msg_end_nested(&request, infodata_off);
-    nl_msg_end_nested(&request, linkinfo_off);
+    nl_msg_end_nested(&request, offsets.data);
+    nl_msg_end_nested(&request, offsets.linkinfo);
 
-    err = nl_transact(NETLINK_ROUTE, &request, NULL);
+    int err = nl_transact(NETLINK_ROUTE, &request, NULL);
     ofpbuf_uninit(&request);
     return err;
+}
+
+int
+ne_nl_create_vxlan(const char *ifname, uint32_t vni,
+                   const struct in6_addr *local_ip, uint16_t dst_port,
+                   int32_t link_ifindex)
+{
+    return ne_nl_create_vxlan__(ifname, &vni, local_ip, dst_port,
+                                link_ifindex);
+}
+
+int
+ne_nl_create_svd_vxlan(const char *ifname, const struct in6_addr *local_ip,
+                       uint16_t dst_port, int32_t link_ifindex)
+{
+    return ne_nl_create_vxlan__(ifname, NULL, local_ip, dst_port,
+                                link_ifindex);
 }
 
 int
@@ -701,4 +776,92 @@ ne_nl_create_vrf(const char *ifname, uint32_t table_id)
                  table_id);
 
     return EINVAL;
+}
+
+static int
+ne_nl_start_bridge_request(struct ofpbuf *request, const char *ifname,
+                           bool add)
+{
+    int32_t index = nl_ifindex_get(ifname);
+    if (!index) {
+        return ENODEV;
+    }
+    ofpbuf_init(request, 0);
+    nl_msg_put_nlmsghdr(request, 0, add ? RTM_SETLINK : RTM_DELLINK,
+                        NLM_F_REQUEST | NLM_F_ACK);
+    struct ifinfomsg *ifi = ofpbuf_put_zeros(request, sizeof *ifi);
+    ifi->ifi_family = AF_BRIDGE;
+    ifi->ifi_index = index;
+    return 0;
+}
+
+int
+ne_nl_set_bridge_port_options(const char *ifname)
+{
+    struct ofpbuf request;
+    int err = ne_nl_start_bridge_request(&request, ifname, true);
+    if (err) {
+        return err;
+    }
+
+    size_t port = nl_msg_start_nested_with_flag(&request, IFLA_PROTINFO);
+    nl_msg_put_u8(&request, IFLA_BRPORT_VLAN_TUNNEL, 1);
+    nl_msg_put_u8(&request, IFLA_BRPORT_NEIGH_SUPPRESS, 1);
+    nl_msg_put_u8(&request, IFLA_BRPORT_LEARNING, 0);
+    nl_msg_end_nested(&request, port);
+    err = nl_transact(NETLINK_ROUTE, &request, NULL);
+    ofpbuf_uninit(&request);
+    return err;
+}
+
+int
+ne_nl_update_vlan(const char *ifname, uint16_t vid,
+                  enum ne_nl_vlan_membership membership, bool add)
+{
+    if (!vid || vid >= VLAN_VID_MASK) {
+        return EINVAL;
+    }
+    struct bridge_vlan_info vlan = { .vid = vid };
+    if (membership == NE_VLAN_DUMMY_PORT && add) {
+        vlan.flags = BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED;
+    }
+
+    struct ofpbuf request;
+    int err = ne_nl_start_bridge_request(&request, ifname, add);
+    if (err) {
+        return err;
+    }
+    size_t af = nl_msg_start_nested(&request, IFLA_AF_SPEC);
+    if (membership == NE_VLAN_BRIDGE_SELF) {
+        nl_msg_put_u16(&request, IFLA_BRIDGE_FLAGS, BRIDGE_FLAGS_SELF);
+    }
+    nl_msg_put_unspec(&request, IFLA_BRIDGE_VLAN_INFO, &vlan, sizeof vlan);
+    nl_msg_end_nested(&request, af);
+    err = nl_transact(NETLINK_ROUTE, &request, NULL);
+    ofpbuf_uninit(&request);
+    return err;
+}
+
+int
+ne_nl_update_vlan_tunnel(const char *ifname, uint16_t vid, uint32_t vni,
+                         bool add)
+{
+    if (!vid || vid >= VLAN_VID_MASK || !vni || vni > 0xffffff) {
+        return EINVAL;
+    }
+    struct ofpbuf request;
+    int err = ne_nl_start_bridge_request(&request, ifname, add);
+    if (err) {
+        return err;
+    }
+    size_t af = nl_msg_start_nested(&request, IFLA_AF_SPEC);
+    size_t tunnel = nl_msg_start_nested(&request,
+                                        IFLA_BRIDGE_VLAN_TUNNEL_INFO);
+    nl_msg_put_u16(&request, IFLA_BRIDGE_VLAN_TUNNEL_VID, vid);
+    nl_msg_put_u32(&request, IFLA_BRIDGE_VLAN_TUNNEL_ID, vni);
+    nl_msg_end_nested(&request, tunnel);
+    nl_msg_end_nested(&request, af);
+    err = nl_transact(NETLINK_ROUTE, &request, NULL);
+    ofpbuf_uninit(&request);
+    return err;
 }
