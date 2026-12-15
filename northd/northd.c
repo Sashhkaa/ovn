@@ -35,6 +35,7 @@
 #include "lib/chassis-index.h"
 #include "lib/ip-mcast-index.h"
 #include "lib/copp.h"
+#include "lib/logical-flow-tags.h"
 #include "lib/mcast-group-index.h"
 #include "lib/ovn-l7.h"
 #include "lib/ovn-nb-idl.h"
@@ -6692,21 +6693,26 @@ build_lswitch_port_sec_op(struct ovn_port *op, struct lflow_table *lflows,
         return;
     }
 
+    DECLARE_INPORT_TAG(op);
     ds_clear(match);
     ds_clear(actions);
-    ds_put_format(match, "inport == %s", op->json_key);
+    ds_put_format(match, MATCH_INPORT_FMT, MATCH_INPORT_ARG(op));
+
     if (!lsp_is_enabled(op->nbsp)) {
         /* Drop packets from disabled logical ports. */
         ovn_lflow_add(lflows, op->od, S_SWITCH_IN_CHECK_PORT_SEC,
-            100, ds_cstr(match), REGBIT_PORT_SEC_DROP" = 1; next;",
-            op->lflow_ref, WITH_IO_PORT(op->key),
-            WITH_HINT(&op->nbsp->header_));
+                      100, ds_cstr(match), REGBIT_PORT_SEC_DROP" = 1; next;",
+                      op->lflow_ref,
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
+        DECLARE_OUTPORT_TAG(op);
         ds_clear(match);
-        ds_put_format(match, "outport == %s", op->json_key);
+        ds_put_format(match, MATCH_OUTPORT_FMT, MATCH_OUTPORT_ARG(op));
         ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_UNKNOWN, 50,
                       ds_cstr(match), debug_drop_action(), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_OUTPORT_KEY(op));
         return;
     }
 
@@ -6721,13 +6727,15 @@ build_lswitch_port_sec_op(struct ovn_port *op, struct lflow_table *lflows,
                       ovn_stage_get_table(S_SWITCH_IN_HAIRPIN));
         ovn_lflow_add(lflows, op->od, S_SWITCH_IN_CHECK_PORT_SEC, 70,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
     } else if (queue_id) {
         ds_put_cstr(actions,
                     REGBIT_PORT_SEC_DROP" = check_in_port_sec(); next;");
         ovn_lflow_add(lflows, op->od, S_SWITCH_IN_CHECK_PORT_SEC, 70,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         if (!lsp_is_localnet(op->nbsp) &&
             !ls_has_localnet_port(op->od)) {
@@ -6739,26 +6747,31 @@ build_lswitch_port_sec_op(struct ovn_port *op, struct lflow_table *lflows,
 
         ds_clear(match);
         if (lsp_is_localnet(op->nbsp)) {
-            ds_put_format(match, "outport == %s", op->json_key);
+            DECLARE_OUTPORT_TAG(op);
+            ds_put_format(match, MATCH_OUTPORT_FMT, MATCH_OUTPORT_ARG(op));
             ovn_lflow_add(lflows, op->od, S_SWITCH_OUT_APPLY_PORT_SEC, 100,
                           ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                          WITH_IO_PORT(op->key),
-                          WITH_HINT(&op->nbsp->header_));
+                          WITH_HINT(&op->nbsp->header_),
+                          WITH_TAG_OUTPORT_KEY(op));
         } else if (ls_has_localnet_port(op->od)) {
             const struct ovn_port *lp = vector_get(&op->od->localnet_ports, 0,
                                                    struct ovn_port *);
-            ds_put_format(match, "outport == %s && inport == %s",
-                          lp->json_key, op->json_key);
+            DECLARE_OUTPORT_TAG(lp);
+            ds_put_format(match, MATCH_OUTPORT_FMT " && " MATCH_INPORT_FMT,
+                          MATCH_OUTPORT_ARG(lp),
+                          MATCH_INPORT_ARG(op));
             ovn_lflow_add(lflows, op->od, S_SWITCH_OUT_APPLY_PORT_SEC, 110,
                           ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                          WITH_IO_PORT(lp->key),
-                          WITH_HINT(&lp->nbsp->header_));
+                          WITH_HINT(&lp->nbsp->header_),
+                          WITH_TAG_INPORT_KEY(op),
+                          WITH_TAG_OUTPORT_KEY(lp));
         }
     } else if (lsp_is_router(op->nbsp)) {
         ds_put_format(actions, REGBIT_FROM_ROUTER_PORT" = 1; next;");
         ovn_lflow_add(lflows, op->od, S_SWITCH_IN_CHECK_PORT_SEC, 70,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
     }
 }
 
@@ -7040,24 +7053,27 @@ skip_port_from_conntrack(const struct ovn_datapath *od, struct ovn_port *op,
     /* Clear the ct_state for packets egressing through localnet ports to
      * prevent them from matching flows in ls_out_acl_eval stage based on
      * ct_state carried over from ingress pipeline */
-    const char *ingress_action = "next;";
     const char *egress_action =
         (has_stateful_acl && !lsp_is_localnet(op->nbsp))
         ? "next;"
         : "flags.pkt_sampled = 0; ct_clear; next;";
 
-    char *ingress_match = xasprintf("ip && inport == %s", op->json_key);
-    char *egress_match = xasprintf("ip && outport == %s", op->json_key);
+    struct ds match = DS_EMPTY_INITIALIZER;
+    DECLARE_INPORT_TAG(op);
+    ds_put_format(&match, "ip && " MATCH_INPORT_FMT, MATCH_INPORT_ARG(op));
+    ovn_lflow_add(lflows, od, in_stage, priority, ds_cstr(&match),
+                  "next;", lflow_ref,
+                  WITH_HINT(&op->nbsp->header_),
+                  WITH_TAG_INPORT_KEY(op));
 
-    ovn_lflow_add(lflows, od, in_stage, priority, ingress_match,
-                  ingress_action, lflow_ref, WITH_IO_PORT(op->key),
-                  WITH_HINT(&op->nbsp->header_));
-    ovn_lflow_add(lflows, od, out_stage, priority, egress_match, egress_action,
-                  lflow_ref, WITH_IO_PORT(op->key),
-                  WITH_HINT(&op->nbsp->header_));
-
-    free(ingress_match);
-    free(egress_match);
+    DECLARE_OUTPORT_TAG(op);
+    ds_clear(&match);
+    ds_put_format(&match, "ip && " MATCH_OUTPORT_FMT, MATCH_OUTPORT_ARG(op));
+    ovn_lflow_add(lflows, od, out_stage, priority, ds_cstr(&match),
+                  egress_action, lflow_ref,
+                  WITH_HINT(&op->nbsp->header_),
+                  WITH_TAG_OUTPORT_KEY(op));
+    ds_destroy(&match);
 }
 
 /* Skip conntrack for traffic from/to EVPN remote VTEPs.

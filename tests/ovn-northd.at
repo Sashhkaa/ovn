@@ -7910,9 +7910,18 @@ AT_CHECK([ovn-sbctl --columns=tags list logical_flow | grep lsp0 -c], [0], [dnl
 
 check ovn-nbctl set logical_switch_port lsp0 enabled=false
 check ovn-nbctl --wait=sb sync
-AT_CHECK([ovn-sbctl --columns=tags list logical_flow | grep lsp0 -c], [0], [dnl
-3
-])
+check_row_count Logical_Flow 1 tags:in_out_port=lsp0
+lsp0_key=$(fetch_column Port_Binding tunnel_key logical_port=lsp0)
+check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_l2_unknown \
+    tags:outport_key="$lsp0_key"
+check_row_count Logical_Flow 1 tags:inport_key="$lsp0_key" \
+    "match=\"__inport == $lsp0_key\""
+
+dnl A real input port named "none" uses its assigned key.
+check ovn-nbctl --wait=sb lsp-add sw0 none -- set Logical_Switch_Port none \
+    enabled=false options:requested-tnl-key=98
+check_column 98 Port_Binding tunnel_key logical_port=none
+check_row_count Logical_Flow 1 tags:inport_key=98 'match="__inport == 98"'
 
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
