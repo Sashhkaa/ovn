@@ -5156,6 +5156,7 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
     bool ls_had_only_router_ports = (!vector_is_empty(&od->router_ports)
             && (vector_len(&od->router_ports) == hmap_count(&od->ports)));
 
+    struct sset changed_port_keys = SSET_INITIALIZER(&changed_port_keys);
     struct ovs_list existing_virtual_ports;
 
     ovs_list_init(&existing_virtual_ports);
@@ -5184,6 +5185,7 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
                     goto fail;
                 }
                 add_op_to_northd_tracked_ports(&trk_lsps->created, op);
+                sset_add(&changed_port_keys, op->key);
             } else if (ls_port_has_changed(new_nbsp)) {
                 /* Existing port updated */
                 bool temp = false;
@@ -5232,6 +5234,10 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
                 }
                 add_op_to_northd_tracked_ports(&trk_lsps->updated, op);
 
+                if (old_tunnel_key != op->tunnel_key) {
+                    sset_add(&changed_port_keys, op->key);
+                }
+
                 if (old_tunnel_key != op->tunnel_key ||
                     !lsp_is_enabled(op->nbsp) ||
                     !op->has_unknown) {
@@ -5265,6 +5271,7 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
                 goto fail;
             }
             add_op_to_northd_tracked_ports(&trk_lsps->deleted, op);
+            sset_add(&changed_port_keys, op->key);
             hmap_remove(&nd->ls_ports, &op->key_node);
             hmap_remove(&od->ports, &op->dp_node);
             sbrec_port_binding_delete(op->sb);
@@ -5295,26 +5302,9 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
         }
     }
 
-    /* Update old virtual ports that have newly created or newly deleted
-     * VIF as parent port. This code handles cases where the virtual port was
-     * created before the parent port or when the parent port was recreated.
-     */
-    struct hmapx_node *hmapx_node;
-
-    struct sset created_or_deleted_ports;
-    sset_init(&created_or_deleted_ports);
-
-    HMAPX_FOR_EACH (hmapx_node, &trk_lsps->created) {
-        op = hmapx_node->data;
-        sset_add(&created_or_deleted_ports, op->nbsp->name);
-    }
-
-    HMAPX_FOR_EACH (hmapx_node, &trk_lsps->deleted) {
-        op = hmapx_node->data;
-        sset_add(&created_or_deleted_ports, op->nbsp->name);
-    }
-
-    if (!sset_is_empty(&created_or_deleted_ports)) {
+    /* Regenerate a virtual port's responder flows when a parent is
+     * created, removed, or assigned a different port key. */
+    if (!sset_is_empty(&changed_port_keys)) {
         LIST_FOR_EACH_POP (op, list, &existing_virtual_ports) {
             const char *virtual_parents =
                 smap_get_def(&op->nbsp->options, "virtual-parents", "");
@@ -5324,7 +5314,7 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
 
             for (vparent = strtok_r(tokstr, ",", &save_ptr); vparent != NULL;
                  vparent = strtok_r(NULL, ",", &save_ptr)) {
-                if (sset_find(&created_or_deleted_ports, vparent)) {
+                if (sset_contains(&changed_port_keys, vparent)) {
                     add_op_to_northd_tracked_ports(&trk_lsps->updated, op);
                     break;
                 }
@@ -5332,11 +5322,12 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
             free(tokstr);
         }
     }
-    sset_destroy(&created_or_deleted_ports);
+    sset_destroy(&changed_port_keys);
 
     return true;
 
 fail:
+    sset_destroy(&changed_port_keys);
     destroy_tracked_ovn_ports(trk_lsps);
     return false;
 }
@@ -6805,9 +6796,10 @@ build_lswitch_learn_fdb_op(
     if (remote || (!strcmp(op->nbsp->type, "") && lsp_can_learn_mac(op->nbsp))
         || lsp_is_switch(op->nbsp)
         || (lsp_is_localnet(op->nbsp) && localnet_can_learn_mac(op->nbsp))) {
+        DECLARE_INPORT_TAG(op);
         ds_clear(match);
         ds_clear(actions);
-        ds_put_format(match, "inport == %s", op->json_key);
+        ds_put_format(match, MATCH_INPORT_FMT, MATCH_INPORT_ARG(op));
         if (lsp_is_localnet(op->nbsp)) {
             ds_put_cstr(actions, "flags.localnet = 1; ");
         }
@@ -6826,13 +6818,14 @@ build_lswitch_learn_fdb_op(
                       REGBIT_LKUP_FDB_DL_INNER " = 1; next;");
         ovn_lflow_add(lflows, op->od, lkup_stage, 120,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         ds_put_cstr(match, " && "REGBIT_LKUP_FDB" == 0");
         ovn_lflow_add(lflows, op->od, put_stage, 120,
                       ds_cstr(match), "put_fdb(inport, eth.src); next;",
-                      op->lflow_ref, WITH_IO_PORT(op->key),
-                      WITH_HINT(&op->nbsp->header_));
+                      op->lflow_ref, WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         /* Lookup: Prio: 110, match: arp (i.e, arp.sha != 0)
          *                    action: REGBIT_LKUP_FDB = lookup_fdb(eth.src);
@@ -6851,7 +6844,8 @@ build_lswitch_learn_fdb_op(
                         " = lookup_fdb(inport, arp.sha); next;");
         ovn_lflow_add(lflows, op->od, lkup_stage, 110,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         ds_put_cstr(match, " && ("REGBIT_LKUP_FDB" == 0 "
                                  "|| " REGBIT_LKUP_FDB_DL_INNER " == 0)");
@@ -6859,8 +6853,8 @@ build_lswitch_learn_fdb_op(
                       ds_cstr(match), "put_fdb(inport, eth.src); "
                                       "put_fdb(inport, arp.sha); "
                                       "next;",
-                      op->lflow_ref, WITH_IO_PORT(op->key),
-                      WITH_HINT(&op->nbsp->header_));
+                      op->lflow_ref, WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         /* Lookup: Prio: 120, match: nd.tll == 0,
          *                    action: REGBIT_LKUP_FDB = lookup_fdb(eth.src).
@@ -6876,13 +6870,14 @@ build_lswitch_learn_fdb_op(
                       REGBIT_LKUP_FDB_DL_INNER " = 1; next;");
         ovn_lflow_add(lflows, op->od, lkup_stage, 120,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         ds_put_cstr(match, " && "REGBIT_LKUP_FDB" == 0");
         ovn_lflow_add(lflows, op->od, put_stage, 120,
                       ds_cstr(match), "put_fdb(inport, eth.src); next;",
-                      op->lflow_ref, WITH_IO_PORT(op->key),
-                      WITH_HINT(&op->nbsp->header_));
+                      op->lflow_ref, WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         /* Lookup: Prio: 110, match: nd_na (i.e, nd_na.tll != 0)
          *                    action: REGBIT_LKUP_FDB = lookup_fdb(eth.src);
@@ -6902,7 +6897,8 @@ build_lswitch_learn_fdb_op(
                         "= lookup_fdb(inport, nd.tll); next;");
         ovn_lflow_add(lflows, op->od, lkup_stage, 110,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         ds_put_cstr(match, " && ("REGBIT_LKUP_FDB" == 0 "
                                  "|| " REGBIT_LKUP_FDB_DL_INNER " == 0)");
@@ -6910,8 +6906,8 @@ build_lswitch_learn_fdb_op(
                       ds_cstr(match), "put_fdb(inport, eth.src); "
                                       "put_fdb(inport, nd.tll); "
                                       "next;",
-                      op->lflow_ref, WITH_IO_PORT(op->key),
-                      WITH_HINT(&op->nbsp->header_));
+                      op->lflow_ref, WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         /* Lookup: Prio: 120, match: nd.sll == 0,
          *                    action: REGBIT_LKUP_FDB = lookup_fdb(eth.src).
@@ -6927,13 +6923,14 @@ build_lswitch_learn_fdb_op(
                       REGBIT_LKUP_FDB_DL_INNER " = 1; next;");
         ovn_lflow_add(lflows, op->od, lkup_stage, 120,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         ds_put_cstr(match, " && "REGBIT_LKUP_FDB" == 0");
         ovn_lflow_add(lflows, op->od, put_stage, 120,
                       ds_cstr(match), "put_fdb(inport, eth.src); next;",
-                      op->lflow_ref, WITH_IO_PORT(op->key),
-                      WITH_HINT(&op->nbsp->header_));
+                      op->lflow_ref, WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         /* Lookup: Prio: 110, match: nd_ns (i.e, nd.sll != 0)
          *                    action: REGBIT_LKUP_FDB = lookup_fdb(eth.src);
@@ -6953,7 +6950,8 @@ build_lswitch_learn_fdb_op(
                         "= lookup_fdb(inport, nd.sll); next;");
         ovn_lflow_add(lflows, op->od, lkup_stage, 110,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         ds_put_cstr(match, " && ("REGBIT_LKUP_FDB" == 0 "
                                  "|| " REGBIT_LKUP_FDB_DL_INNER " == 0)");
@@ -6961,8 +6959,8 @@ build_lswitch_learn_fdb_op(
                       ds_cstr(match), "put_fdb(inport, eth.src); "
                                       "put_fdb(inport, nd.sll); "
                                       "next;",
-                      op->lflow_ref, WITH_IO_PORT(op->key),
-                      WITH_HINT(&op->nbsp->header_));
+                      op->lflow_ref, WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         /* Lookup: Prio: 100, match: any eth packet,
          *                    action: REGBIT_LKUP_FDB = lookup_fdb(eth.src).
@@ -6975,13 +6973,14 @@ build_lswitch_learn_fdb_op(
                       " = lookup_fdb(inport, eth.src); next;");
         ovn_lflow_add(lflows, op->od, lkup_stage, 100,
                       ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                      WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
 
         ds_put_cstr(match, " && "REGBIT_LKUP_FDB" == 0");
         ovn_lflow_add(lflows, op->od, put_stage, 100,
                       ds_cstr(match), "put_fdb(inport, eth.src); next;",
-                      op->lflow_ref, WITH_IO_PORT(op->key),
-                      WITH_HINT(&op->nbsp->header_));
+                      op->lflow_ref, WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_INPORT_KEY(op));
     }
 }
 
@@ -10237,7 +10236,7 @@ build_lswitch_rport_arp_req_flow(
     arp_nd_ns_match(ips, addr_family, &m);
     ds_clone(&match, &m);
 
-    bool has_cr_port = patch_op->cr_port;
+    struct ovn_port *cr_port = patch_op->cr_port;
 
     /* If the patch_op has a chassis resident port, it means
      *    - its peer is a distributed gateway port (DGP) and
@@ -10248,9 +10247,9 @@ build_lswitch_rport_arp_req_flow(
      * the DGP's MAC are sent to the chassis where the DGP resides.
      * */
 
-    if (has_cr_port) {
+    if (cr_port) {
         ds_put_format(&match, " && is_chassis_resident(%s)",
-                      patch_op->cr_port->json_key);
+                      cr_port->json_key);
     }
 
     if (addr_family == AF_INET) {
@@ -10262,12 +10261,14 @@ build_lswitch_rport_arp_req_flow(
      * ports then flood it there as well.
      */
     if (vector_len(&od->router_ports) != od->nbs->n_ports) {
-        ds_put_format(&actions, "clone {outport = %s; output; }; "
+        DECLARE_SET_OUTPORT_TAG(patch_op);
+        ds_put_format(&actions, "clone {" SET_OUTPORT_FMT "; output; }; "
                                 "outport = \""MC_UNKNOWN"\"; output;",
-                      patch_op->json_key);
+                      SET_OUTPORT_ARG(patch_op));
         ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, priority,
                       ds_cstr(&match), ds_cstr(&actions), lflow_ref,
-                      WITH_HINT(stage_hint));
+                      WITH_HINT(stage_hint),
+                      WITH_TAG_OUTPORT_SET_KEY(patch_op));
         if (addr_family == AF_INET) {
             ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, priority + 10,
                           ds_cstr(&m_garp),
@@ -10275,30 +10276,37 @@ build_lswitch_rport_arp_req_flow(
                           lflow_ref, WITH_HINT(stage_hint));
         }
     } else {
-        ds_put_format(&actions, "outport = %s; output;", patch_op->json_key);
+        DECLARE_SET_OUTPORT_TAG(patch_op);
+        ds_put_format(&actions, SET_OUTPORT_FMT "; output;",
+                      SET_OUTPORT_ARG(patch_op));
         ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, priority,
                       ds_cstr(&match), ds_cstr(&actions), lflow_ref,
-                      WITH_HINT(stage_hint));
+                      WITH_HINT(stage_hint),
+                      WITH_TAG_OUTPORT_SET_KEY(patch_op));
     }
 
-    if (has_cr_port) {
+    if (cr_port) {
         ds_clear(&match);
         ds_put_format(&match, "%s && !is_chassis_resident(%s)", ds_cstr(&m),
-                      patch_op->cr_port->json_key);
+                      cr_port->json_key);
         ds_clear(&actions);
         if (vector_len(&od->router_ports) != od->nbs->n_ports) {
-            ds_put_format(&actions, "clone {outport = %s; output; }; "
+            DECLARE_SET_OUTPORT_TAG(cr_port);
+            ds_put_format(&actions, "clone {" SET_OUTPORT_FMT "; output; }; "
                                     "outport = \""MC_UNKNOWN"\"; output;",
-                          patch_op->cr_port->json_key);
+                          SET_OUTPORT_ARG(cr_port));
             ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, priority,
                           ds_cstr(&match), ds_cstr(&actions), lflow_ref,
-                          WITH_HINT(stage_hint));
+                          WITH_HINT(stage_hint),
+                          WITH_TAG_OUTPORT_SET_KEY(cr_port));
         } else {
-            ds_put_format(&actions, "outport = %s; output;",
-                          patch_op->cr_port->json_key);
+            DECLARE_SET_OUTPORT_TAG(cr_port);
+            ds_put_format(&actions, SET_OUTPORT_FMT "; output;",
+                          SET_OUTPORT_ARG(cr_port));
             ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, priority,
                           ds_cstr(&match), ds_cstr(&actions), lflow_ref,
-                          WITH_HINT(stage_hint));
+                          WITH_HINT(stage_hint),
+                          WITH_TAG_OUTPORT_SET_KEY(cr_port));
         }
     }
 
@@ -11090,14 +11098,15 @@ build_lswitch_arp_nd_responder_known_ips(struct ovn_port *op,
                 continue;
             }
 
+            DECLARE_INPORT_TAG(vp);
             if (!addr_is_ipv6(virtual_ip)) {
                 ds_clear(match);
-                ds_put_format(match, "inport == \"%s\" && "
-                        "((arp.op == 1 && arp.spa == %s && "
-                        "arp.tpa == %s) || (arp.op == 2 && "
-                        "arp.spa == %s))",
-                        vparent, virtual_ip, virtual_ip,
-                        virtual_ip);
+                ds_put_format(match, MATCH_INPORT_FMT " && "
+                              "((arp.op == 1 && arp.spa == %s && "
+                              "arp.tpa == %s) || (arp.op == 2 && "
+                              "arp.spa == %s))",
+                              MATCH_INPORT_ARG(vp),
+                              virtual_ip, virtual_ip, virtual_ip);
             } else {
                 struct ipv6_netaddr na;
                 /* Find VIP multicast group */
@@ -11106,15 +11115,13 @@ build_lswitch_arp_nd_responder_known_ips(struct ovn_port *op,
                           sizeof na.sn_addr_s);
 
                 ds_clear(match);
-                ds_put_format(match, "inport == \"%s\" && "
-                        "((nd_ns && ip6.dst == {%s, %s} && "
-                        "nd.target == %s) ||"
-                        "(nd_na && nd.target == %s))",
-                        vparent,
-                        virtual_ip,
-                        na.sn_addr_s,
-                        virtual_ip,
-                        virtual_ip);
+                ds_put_format(match, MATCH_INPORT_FMT " && "
+                              "((nd_ns && ip6.dst == {%s, %s} && "
+                              "nd.target == %s) ||"
+                              "(nd_na && nd.target == %s))",
+                              MATCH_INPORT_ARG(vp),
+                              virtual_ip, na.sn_addr_s, virtual_ip,
+                              virtual_ip);
             }
 
             ds_clear(actions);
@@ -11124,8 +11131,8 @@ build_lswitch_arp_nd_responder_known_ips(struct ovn_port *op,
                 op->json_key);
             ovn_lflow_add(lflows, op->od, S_SWITCH_IN_ARP_ND_RSP, 100,
                           ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                          WITH_IO_PORT(vparent),
-                          WITH_HINT(&vp->nbsp->header_));
+                          WITH_HINT(&vp->nbsp->header_),
+                          WITH_TAG_INPORT_KEY(vp));
         }
 
         free(tokstr);
@@ -11211,12 +11218,14 @@ build_lswitch_arp_nd_responder_known_ips(struct ovn_port *op,
                  * address is intended to detect situations where the
                  * network is not working as configured, so dropping the
                  * request would frustrate that intent.) */
+                DECLARE_INPORT_TAG(op);
                 ds_truncate(match, match_arp_len);
-                ds_put_format(match, " && inport == %s", op->json_key);
+                ds_put_format(match, " && " MATCH_INPORT_FMT,
+                              MATCH_INPORT_ARG(op));
                 ovn_lflow_add(lflows, op->od, S_SWITCH_IN_ARP_ND_RSP, 100,
                               ds_cstr(match), "next;", op->lflow_ref,
-                              WITH_IO_PORT(op->key),
-                              WITH_HINT(&op->nbsp->header_));
+                              WITH_HINT(&op->nbsp->header_),
+                              WITH_TAG_INPORT_KEY(op));
             }
 
             /* For ND solicitations:
@@ -11279,12 +11288,14 @@ build_lswitch_arp_nd_responder_known_ips(struct ovn_port *op,
 
                 /* Do not reply to a solicitation from the port that owns
                  * the address (otherwise DAD detection will fail). */
+                DECLARE_INPORT_TAG(op);
                 ds_truncate(match, match_nd_len);
-                ds_put_format(match, " && inport == %s", op->json_key);
+                ds_put_format(match, " && " MATCH_INPORT_FMT,
+                              MATCH_INPORT_ARG(op));
                 ovn_lflow_add(lflows, op->od, S_SWITCH_IN_ARP_ND_RSP, 100,
                               ds_cstr(match), "next;", op->lflow_ref,
-                              WITH_IO_PORT(op->key),
-                              WITH_HINT(&op->nbsp->header_));
+                              WITH_HINT(&op->nbsp->header_),
+                              WITH_TAG_INPORT_KEY(op));
             }
         }
     }
@@ -11976,6 +11987,29 @@ add_lrp_chassis_resident_check(struct ovn_port *op,
 }
 
 /* Ingress table 25: Destination lookup, unicast handling (priority 50), */
+/* Build a unicast output action and any required multicast clone. */
+static uint32_t
+build_lswitch_unicast_action(struct ds *actions, bool enabled,
+                             bool clone_to_unknown,
+                             const struct ovn_port *op)
+{
+    ds_clear(actions);
+    if (!enabled) {
+        ds_put_cstr(actions, debug_drop_action());
+        return 0;
+    }
+    if (clone_to_unknown) {
+        ds_put_cstr(actions, "clone {");
+    }
+
+    DECLARE_SET_OUTPORT_TAG(op);
+    ds_put_format(actions, SET_OUTPORT_FMT "; output;", SET_OUTPORT_ARG(op));
+    if (clone_to_unknown) {
+        ds_put_cstr(actions, " };outport = \""MC_UNKNOWN"\"; output;");
+    }
+    return ACCESS_SET_OUTPORT_TAG(op);
+}
+
 static void
 build_lswitch_ip_unicast_lookup(struct ovn_port *op,
                                 struct lflow_table *lflows,
@@ -11996,14 +12030,9 @@ build_lswitch_ip_unicast_lookup(struct ovn_port *op,
         return;
     }
 
-    bool lsp_clone_to_unknown = lsp_is_clone_to_unknown(op->nbsp);
+    bool clone_to_unknown = lsp_is_clone_to_unknown(op->nbsp)
+                            && op->od->has_unknown;
     bool lsp_enabled = lsp_is_enabled(op->nbsp);
-    const char *action = lsp_enabled
-                         ? ((lsp_clone_to_unknown && op->od->has_unknown)
-                         ? "clone {outport = %s; output; };"
-                           "outport = \""MC_UNKNOWN "\"; output;"
-                         : "outport = %s; output;")
-                         : debug_drop_action();
 
     if (lsp_is_router(op->nbsp) && op->peer && op->peer->nbrp) {
         /* Distributed gateway ports default to centralized mode.
@@ -12041,37 +12070,44 @@ build_lswitch_ip_unicast_lookup(struct ovn_port *op,
              * If that's the case, make sure that the packets destined to
              * the DGP's MAC are sent to the chassis where the DGP resides.
              * */
-            ds_clear(actions);
-            ds_put_format(actions, action, op->cr_port->json_key);
+            struct ovn_port *cr_port = op->cr_port;
+            DECLARE_SET_OUTPORT_TAG(cr_port) =
+                build_lswitch_unicast_action(actions, lsp_enabled,
+                                             clone_to_unknown, cr_port);
 
             struct ds m = DS_EMPTY_INITIALIZER;
             ds_put_format(&m, "eth.dst == %s && !is_chassis_resident(%s)",
                           op->peer->lrp_networks.ea_s,
-                          op->cr_port->json_key);
+                          cr_port->json_key);
 
             ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_LKUP, 50, ds_cstr(&m),
                           ds_cstr(actions), op->lflow_ref,
-                          WITH_HINT(&op->nbsp->header_));
+                          WITH_HINT(&op->nbsp->header_),
+                          WITH_TAG_OUTPORT_SET_KEY(cr_port));
             ds_destroy(&m);
             ds_put_format(match, " && is_chassis_resident(%s)",
-                          op->cr_port->json_key);
+                          cr_port->json_key);
         }
 
-        ds_clear(actions);
-        ds_put_format(actions, action, op->json_key);
+        DECLARE_SET_OUTPORT_TAG(op) =
+            build_lswitch_unicast_action(actions, lsp_enabled,
+                                         clone_to_unknown, op);
         ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_LKUP, 50, ds_cstr(match),
                       ds_cstr(actions), op->lflow_ref,
-                      WITH_HINT(&op->nbsp->header_));
+                      WITH_HINT(&op->nbsp->header_),
+                      WITH_TAG_OUTPORT_SET_KEY(op));
     } else {
-        ds_clear(actions);
-        ds_put_format(actions, action, op->json_key);
+        DECLARE_SET_OUTPORT_TAG(op) =
+            build_lswitch_unicast_action(actions, lsp_enabled,
+                                         clone_to_unknown, op);
         for (size_t i = 0; i < op->n_lsp_addrs; i++) {
             ds_clear(match);
             ds_put_format(match, "eth.dst == %s", op->lsp_addrs[i].ea_s);
 
             ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_LKUP, 50,
                           ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                          WITH_HINT(&op->nbsp->header_));
+                          WITH_HINT(&op->nbsp->header_),
+                          WITH_TAG_OUTPORT_SET_KEY(op));
         }
     }
 }
@@ -12094,9 +12130,7 @@ build_lswitch_ip_unicast_lookup_for_nats(
     ovs_assert(uuid_equals(&op->peer->od->nbr->header_.uuid,
                            &lr_stateful_rec->nbr_uuid));
 
-    const char *action = lsp_is_enabled(op->nbsp) ?
-                         "outport = %s; output;" :
-                         debug_drop_action();
+    bool lsp_enabled = lsp_is_enabled(op->nbsp);
     struct eth_addr mac;
 
     /* Add ethernet addresses specified in NAT rules on
@@ -12115,11 +12149,12 @@ build_lswitch_ip_unicast_lookup_for_nats(
                           ETH_ADDR_ARGS(mac),
                           nat->nb->logical_port);
 
-            ds_clear(actions);
-            ds_put_format(actions, action, op->json_key);
+            DECLARE_SET_OUTPORT_TAG(op) =
+                build_lswitch_unicast_action(actions, lsp_enabled, false, op);
             ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_LKUP, 50,
                           ds_cstr(match), ds_cstr(actions), lflow_ref,
-                          WITH_HINT(&op->nbsp->header_));
+                          WITH_HINT(&op->nbsp->header_),
+                          WITH_TAG_OUTPORT_SET_KEY(op));
         }
     }
 }
@@ -14908,17 +14943,19 @@ build_lswitch_icmp_packet_toobig_admin_flows(
 
     if (!lsp_is_router(op->nbsp)) {
         for (size_t i = 0; i < op->n_lsp_addrs; i++) {
+            DECLARE_OUTPORT_TAG(op);
             ds_clear(match);
             ds_put_format(match,
                           "((ip4 && icmp4.type == 3 && icmp4.code == 4) ||"
                           " (ip6 && icmp6.type == 2 && icmp6.code == 0)) &&"
-                          " eth.src == %s && outport == %s &&"
+                          " eth.src == %s && " MATCH_OUTPORT_FMT " &&"
                           " !is_chassis_resident(%s) && flags.tunnel_rx == 1",
-                          op->lsp_addrs[i].ea_s, op->json_key,
+                          op->lsp_addrs[i].ea_s,
+                          MATCH_OUTPORT_ARG(op),
                           op->json_key);
             ovn_lflow_add(lflows, op->od, S_SWITCH_IN_CHECK_PORT_SEC, 110,
                           ds_cstr(match), "outport <-> inport; next;",
-                          op->lflow_ref);
+                          op->lflow_ref, WITH_TAG_OUTPORT_KEY(op));
         }
         return;
     }
@@ -14930,14 +14967,15 @@ build_lswitch_icmp_packet_toobig_admin_flows(
 
     ds_clear(match);
     if (peer->od->is_gw_router) {
-        ds_put_format(match,
-                      "((ip4 && icmp4.type == 3 && icmp4.code == 4) ||"
+        DECLARE_OUTPORT_TAG(op);
+        ds_put_format(match, "((ip4 && icmp4.type == 3 && icmp4.code == 4) ||"
                       " (ip6 && icmp6.type == 2 && icmp6.code == 0)) && "
-                      "eth.src == %s && outport == %s && flags.tunnel_rx == 1",
-                      peer->nbrp->mac, op->json_key);
+                      "eth.src == %s && " MATCH_OUTPORT_FMT
+                      " && flags.tunnel_rx == 1", peer->nbrp->mac,
+                      MATCH_OUTPORT_ARG(op));
         ovn_lflow_add(lflows, op->od, S_SWITCH_IN_CHECK_PORT_SEC, 120,
                       ds_cstr(match), "outport <-> inport; next;",
-                      op->lflow_ref);
+                      op->lflow_ref, WITH_TAG_OUTPORT_KEY(op));
     } else {
         ds_put_format(match,
                       "((ip4 && icmp4.type == 3 && icmp4.code == 4) ||"

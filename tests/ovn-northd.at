@@ -7904,14 +7904,12 @@ check ovn-nbctl lsp-add sw0 lsp0 \
     -- lsp-set-port-security lsp0 "00:00:00:00:ff:01 1.2.3.4"
 
 check ovn-nbctl --wait=sb sync
-AT_CHECK([ovn-sbctl --columns=tags list logical_flow | grep lsp0 -c], [0], [dnl
-1
-])
+lsp0_key=$(fetch_column Port_Binding tunnel_key logical_port=lsp0)
+check_row_count Logical_Flow 1 tags:inport_key="$lsp0_key"
 
 check ovn-nbctl set logical_switch_port lsp0 enabled=false
 check ovn-nbctl --wait=sb sync
-check_row_count Logical_Flow 1 tags:in_out_port=lsp0
-lsp0_key=$(fetch_column Port_Binding tunnel_key logical_port=lsp0)
+check_row_count Logical_Flow 2 tags:inport_key="$lsp0_key"
 check_row_count Logical_Flow 1 external_ids:stage-name=ls_in_l2_unknown \
     tags:outport_key="$lsp0_key"
 check_row_count Logical_Flow 1 tags:inport_key="$lsp0_key" \
