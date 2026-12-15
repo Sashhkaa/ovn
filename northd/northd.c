@@ -5302,6 +5302,20 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
         }
     }
 
+    if (!sset_is_empty(&changed_port_keys)) {
+        VECTOR_FOR_EACH (&od->router_ports, op) {
+            if (op->peer && op->peer->nbrp) {
+                const char *redirect =
+                    smap_get(&op->peer->nbrp->options,
+                             "routing-protocol-redirect");
+                if (redirect && sset_contains(&changed_port_keys, redirect)) {
+                    /* The peer router port owns these switch flows. */
+                    goto fail;
+                }
+            }
+        }
+    }
+
     /* Regenerate a virtual port's responder flows when a parent is
      * created, removed, or assigned a different port key. */
     if (!sset_is_empty(&changed_port_keys)) {
@@ -12511,8 +12525,10 @@ build_routing_policy_flow(struct lflow_table *lflows, struct ovn_datapath *od,
     const struct nbrec_logical_router_policy *rule = rp->rule;
     struct ds match = DS_EMPTY_INITIALIZER;
     struct ds actions = DS_EMPTY_INITIALIZER;
+    bool reroute = !strcmp(rule->action, "reroute");
 
-    if (!strcmp(rule->action, "reroute")) {
+    DECLARE_SET_OUTPORT_TAG(out_port) = 0;
+    if (reroute) {
         ovs_assert(vector_len(&rp->valid_nexthops) <= 1);
 
         if (vector_len(&rp->valid_nexthops) == 0) {
@@ -12539,7 +12555,7 @@ build_routing_policy_flow(struct lflow_table *lflows, struct ovn_datapath *od,
         ds_put_format(&actions, "%s = %s; "
                       "%s = %s; "
                       "eth.src = %s; "
-                      "outport = %s; "
+                      SET_OUTPORT_FMT "; "
                       "flags.loopback = 1; "
                       REG_ECMP_GROUP_ID" = 0; "
                       REGBIT_NEXTHOP_IS_IPV4" = %d; "
@@ -12549,7 +12565,7 @@ build_routing_policy_flow(struct lflow_table *lflows, struct ovn_datapath *od,
                       is_ipv4 ? REG_SRC_IPV4 : REG_SRC_IPV6,
                       lrp_addr_s,
                       out_port->lrp_networks.ea_s,
-                      out_port->json_key,
+                      SET_OUTPORT_ARG(out_port),
                       is_ipv4);
     } else if (!strcmp(rule->action, "jump")) {
         ds_put_format(&actions, REG_POLICY_CHAIN_ID
@@ -12577,9 +12593,9 @@ build_routing_policy_flow(struct lflow_table *lflows, struct ovn_datapath *od,
         size_t match_len = match.length;
 
         ds_put_format(&actions, "eth.src = %s; "
-                                "outport = %s; "
+                                SET_OUTPORT_FMT "; "
                                 "flags.loopback = 1; ",
-                      out_port->lrp_networks.ea_s, out_port->json_key);
+                      out_port->lrp_networks.ea_s, SET_OUTPORT_ARG(out_port));
         size_t actions_len = actions.length;
 
         if (out_port->lrp_networks.n_ipv4_addrs) {
@@ -12591,7 +12607,8 @@ build_routing_policy_flow(struct lflow_table *lflows, struct ovn_datapath *od,
                           out_port->lrp_networks.ipv4_addrs[0].addr_s);
             ovn_lflow_add(lflows, od, S_ROUTER_IN_POLICY, rule->priority,
                           ds_cstr(&match), ds_cstr(&actions),
-                          lflow_ref, WITH_HINT(stage_hint));
+                          lflow_ref, WITH_HINT(stage_hint),
+                          WITH_TAG_OUTPORT_SET_KEY(out_port));
         }
         ds_truncate(&match, match_len);
         ds_truncate(&actions, actions_len);
@@ -12608,7 +12625,8 @@ build_routing_policy_flow(struct lflow_table *lflows, struct ovn_datapath *od,
                               out_port->lrp_networks.ipv6_addrs[i].addr_s);
                 ovn_lflow_add(lflows, od, S_ROUTER_IN_POLICY, rule->priority,
                               ds_cstr(&match), ds_cstr(&actions),
-                              lflow_ref, WITH_HINT(stage_hint));
+                              lflow_ref, WITH_HINT(stage_hint),
+                              WITH_TAG_OUTPORT_SET_KEY(out_port));
                 break;
             }
         }
@@ -12620,8 +12638,9 @@ build_routing_policy_flow(struct lflow_table *lflows, struct ovn_datapath *od,
     build_routing_policy_lflow_match(&match, rp, rule, false);
 
     ovn_lflow_add(lflows, od, S_ROUTER_IN_POLICY, rule->priority,
-                 ds_cstr(&match), ds_cstr(&actions), lflow_ref,
-                 WITH_HINT(stage_hint));
+                  ds_cstr(&match), ds_cstr(&actions), lflow_ref,
+                  WITH_HINT(stage_hint),
+                  WITH_TAG_OUTPORT_SET_KEY(out_port));
     ds_destroy(&match);
     ds_destroy(&actions);
 }
@@ -12657,11 +12676,11 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
             ds_put_format(&actions, "pkt.mark = %u; ", pkt_mark);
         }
 
-
+        DECLARE_SET_OUTPORT_TAG(out_port);
         ds_put_format(&actions, "%s = %s; "
                       "%s = %s; "
                       "eth.src = %s; "
-                      "outport = %s; "
+                      SET_OUTPORT_FMT "; "
                       "flags.loopback = 1; "
                       REGBIT_NEXTHOP_IS_IPV4" = %d; "
                       "next;",
@@ -12670,7 +12689,7 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
                       is_ipv4 ? REG_SRC_IPV4 : REG_SRC_IPV6,
                       lrp_addr_s,
                       out_port->lrp_networks.ea_s,
-                      out_port->json_key,
+                      SET_OUTPORT_ARG(out_port),
                       is_ipv4);
 
         ds_clear(&match);
@@ -12679,7 +12698,8 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
                       rp->ecmp_group_id, i + 1);
         ovn_lflow_add(lflows, od, S_ROUTER_IN_POLICY_ECMP, 100,
                       ds_cstr(&match), ds_cstr(&actions), lflow_ref,
-                      WITH_HINT(&rule->header_));
+                      WITH_HINT(&rule->header_),
+                      WITH_TAG_OUTPORT_SET_KEY(out_port));
         i++;
     }
 
@@ -12754,12 +12774,14 @@ build_route_table_lflow(struct ovn_port *op, struct lflow_table *lflows,
         return;
     }
 
-    ds_put_format(&match, "inport == %s", op->json_key);
+    DECLARE_INPORT_TAG(op);
+    ds_put_format(&match, MATCH_INPORT_FMT, MATCH_INPORT_ARG(op));
     ds_put_format(&actions, "%s = %d; next;",
                   REG_ROUTE_TABLE_ID, rtb_id);
 
     ovn_lflow_add(lflows, op->od, S_ROUTER_IN_IP_ROUTING_PRE, 100,
-                  ds_cstr(&match), ds_cstr(&actions), lflow_ref);
+                  ds_cstr(&match), ds_cstr(&actions), lflow_ref,
+                  WITH_TAG_INPORT_KEY(op));
 
     ds_destroy(&match);
     ds_destroy(&actions);
@@ -13335,14 +13357,16 @@ add_ecmp_symmetric_reply_flows(struct lflow_table *lflows,
     /* If symmetric ECMP replies are enabled, then packets that arrive over
      * an ECMP route need to go through conntrack.
      */
-    ds_put_format(&match, "inport == %s && ip%s.%s == %s",
-                  out_port->json_key,
+    DECLARE_INPORT_TAG(out_port);
+    ds_put_format(&match, MATCH_INPORT_FMT " && ip%s.%s == %s",
+                  MATCH_INPORT_ARG(out_port),
                   IN6_IS_ADDR_V4MAPPED(&route->prefix) ? "4" : "6",
                   route->is_src_route ? "dst" : "src",
                   cidr);
     free(cidr);
     ovn_lflow_add(lflows, od, S_ROUTER_IN_DEFRAG, 100, ds_cstr(&match),
-                  "ct_next;", lflow_ref, WITH_HINT(route->source_hint));
+                  "ct_next;", lflow_ref, WITH_HINT(route->source_hint),
+                  WITH_TAG_INPORT_KEY(out_port));
 
     /* And packets that go out over an ECMP route need conntrack */
     ovn_lflow_add(lflows, od, S_ROUTER_IN_DEFRAG, 100, ds_cstr(route_match),
@@ -13361,7 +13385,8 @@ add_ecmp_symmetric_reply_flows(struct lflow_table *lflows,
             "next;",
             out_port->sb->tunnel_key);
     ovn_lflow_add(lflows, od, S_ROUTER_IN_ECMP_STATEFUL, 100, ds_cstr(&match),
-                  ds_cstr(&actions), lflow_ref, WITH_HINT(route->source_hint));
+                  ds_cstr(&actions), lflow_ref, WITH_HINT(route->source_hint),
+                  WITH_TAG_INPORT_KEY(out_port));
 
     /* Bypass ECMP selection if we already have ct_label information
      * for where to route the packet.
@@ -13381,10 +13406,13 @@ add_ecmp_symmetric_reply_flows(struct lflow_table *lflows,
                       is_ipv4_nexthop ? REG_SRC_IPV4 : REG_SRC_IPV6,
                       port_ip);
     }
-    ds_put_format(&actions, "outport = %s; next;",
-                  out_port->json_key);
+
+    DECLARE_SET_OUTPORT_TAG(out_port);
+    ds_put_format(&actions, SET_OUTPORT_FMT "; next;",
+                  SET_OUTPORT_ARG(out_port));
     ovn_lflow_add(lflows, od, S_ROUTER_IN_IP_ROUTING, 10300, ds_cstr(&match),
-                  ds_cstr(&actions), lflow_ref, WITH_HINT(route->source_hint));
+                  ds_cstr(&actions), lflow_ref, WITH_HINT(route->source_hint),
+                  WITH_TAG_OUTPORT_SET_KEY(out_port));
 
     /* Egress reply traffic for symmetric ECMP routes skips router policies. */
     ovn_lflow_add(lflows, od, S_ROUTER_IN_POLICY, 65535, ds_cstr(&ecmp_reply),
@@ -13499,6 +13527,7 @@ build_ecmp_route_flow(struct lflow_table *lflows,
     struct sset visited_ports = SSET_INITIALIZER(&visited_ports);
     VECTOR_FOR_EACH_PTR (&eg->route_list, er) {
         const struct parsed_route *route = er->route;
+        const struct ovn_port *out_port = route->out_port;
 
         ds_clear(&match);
         ds_put_format(&match, REG_ECMP_GROUP_ID" == %"PRIu16" && "
@@ -13521,10 +13550,10 @@ build_ecmp_route_flow(struct lflow_table *lflows,
          */
         if (smap_get(&od->nbr->options, "chassis") &&
             route->ecmp_symmetric_reply && sset_add(&visited_ports,
-                                                    route->out_port->key)) {
+                                                    out_port->key)) {
             add_ecmp_symmetric_reply_flows(lflows, od, route->lrp_addr_s,
                                            is_ipv4_nexthop,
-                                           route->out_port,
+                                           out_port,
                                            route, &route_match,
                                            lflow_ref);
         }
@@ -13537,12 +13566,13 @@ build_ecmp_route_flow(struct lflow_table *lflows,
                           is_ipv4_nexthop ? REG_SRC_IPV4 : REG_SRC_IPV6,
                           route->lrp_addr_s);
         }
-        ds_put_format(&actions,
-                      "; eth.src = %s; "
-                      "outport = %s; "
+
+        DECLARE_SET_OUTPORT_TAG(out_port);
+        ds_put_format(&actions, "; eth.src = %s; "
+                      SET_OUTPORT_FMT "; "
                       REGBIT_NEXTHOP_IS_IPV4" = %d; ",
-                      route->out_port->lrp_networks.ea_s,
-                      route->out_port->json_key,
+                      out_port->lrp_networks.ea_s,
+                      SET_OUTPORT_ARG(out_port),
                       is_ipv4_nexthop);
         if (route->ecmp_symmetric_reply) {
             ds_put_cstr(&actions, REGBIT_NEEDS_ECMP_STATEFUL_COMMIT " = 1; ");
@@ -13550,7 +13580,8 @@ build_ecmp_route_flow(struct lflow_table *lflows,
         ds_put_cstr(&actions, "next;");
         ovn_lflow_add(lflows, od, S_ROUTER_IN_IP_ROUTING_ECMP, 100,
                       ds_cstr(&match), ds_cstr(&actions), lflow_ref,
-                      WITH_HINT(route->source_hint));
+                      WITH_HINT(route->source_hint),
+                      WITH_TAG_OUTPORT_SET_KEY(out_port));
     }
     sset_destroy(&visited_ports);
     ds_destroy(&match);
@@ -13570,6 +13601,7 @@ add_route(struct lflow_table *lflows, const struct ovn_datapath *od,
           bool override_connected)
 {
     struct ds match = DS_EMPTY_INITIALIZER;
+    struct ds actions = DS_EMPTY_INITIALIZER;
     uint16_t priority = calc_priority(plen, source, override_connected,
                                       is_src_route, false);
     const struct ovn_port *op_inport = NULL;
@@ -13587,8 +13619,10 @@ add_route(struct lflow_table *lflows, const struct ovn_datapath *od,
         return;
     }
 
+    DECLARE_INPORT_TAG(op_inport) = 0;
     if (op_inport) {
-        ds_put_format(&match, "inport == %s && ", op_inport->json_key);
+        ds_put_format(&match, MATCH_INPORT_FMT " && ",
+                      MATCH_INPORT_ARG(op_inport));
     }
     if (rtb_id || source == ROUTE_SOURCE_STATIC ||
         source == ROUTE_SOURCE_LEARNED) {
@@ -13600,59 +13634,63 @@ add_route(struct lflow_table *lflows, const struct ovn_datapath *od,
                   is_src_route ? "src" : "dst",
                   network_s, plen);
 
-    struct ds common_actions = DS_EMPTY_INITIALIZER;
-    struct ds actions = DS_EMPTY_INITIALIZER;
+    struct ds route_actions = DS_EMPTY_INITIALIZER;
+    DECLARE_SET_OUTPORT_TAG(op) = 0;
     if (is_discard_route) {
-        ds_put_cstr(&actions, debug_drop_action());
+        ds_put_cstr(&route_actions, debug_drop_action());
     } else {
-        ds_put_format(&common_actions, REG_ECMP_GROUP_ID" = 0; ");
+        ds_put_format(&actions, REG_ECMP_GROUP_ID" = 0; ");
         if (gateway) {
-            ds_put_format(&common_actions, "%s = ",
+            ds_put_format(&actions, "%s = ",
                           is_ipv4_nexthop ? REG_NEXT_HOP_IPV4 :
                                             REG_NEXT_HOP_IPV6);
-            ipv6_format_mapped(gateway, &common_actions);
+            ipv6_format_mapped(gateway, &actions);
         } else {
-            ds_put_format(&common_actions, "%s = ip%s.dst",
+            ds_put_format(&actions, "%s = ip%s.dst",
                           is_ipv4_prefix ? REG_NEXT_HOP_IPV4 :
                                            REG_NEXT_HOP_IPV6,
                           is_ipv4_prefix ? "4" : "6");
         }
         if (lrp_addr_s) {
-            ds_put_format(&common_actions, "; %s = %s",
+            ds_put_format(&actions, "; %s = %s",
                           is_ipv4_nexthop ? REG_SRC_IPV4 : REG_SRC_IPV6,
                           lrp_addr_s);
         }
-        ds_put_format(&common_actions,
-                      "; eth.src = %s; "
-                      "outport = %s; "
+        ds_put_format(&actions, "; eth.src = %s; "
+                      SET_OUTPORT_FMT "; "
                       "flags.loopback = 1; "
                       REGBIT_NEXTHOP_IS_IPV4" = %d; "
-                      "next;",
-                      op->lrp_networks.ea_s,
-                      op->json_key,
+                      "next;", op->lrp_networks.ea_s,
+                      SET_OUTPORT_ARG(op),
                       is_ipv4_nexthop);
-        ds_put_format(&actions, "ip.ttl--; %s", ds_cstr(&common_actions));
+        ds_put_format(&route_actions, "ip.ttl--; %s", ds_cstr(&actions));
     }
 
     ovn_lflow_add(lflows, od, S_ROUTER_IN_IP_ROUTING, priority,
-                  ds_cstr(&match), ds_cstr(&actions), lflow_ref,
-                  WITH_HINT(stage_hint));
+                  ds_cstr(&match), ds_cstr(&route_actions), lflow_ref,
+                  WITH_HINT(stage_hint),
+                  WITH_TAG_INPORT_KEY(op_inport),
+                  WITH_TAG_OUTPORT_SET_KEY(op));
     if (op && !is_transit_router_port(op) &&
         bfd_is_port_running(bfd_ports, op->key)) {
         /* BFD packets generated by ovn-controller are injected with their
          * logical router port set as the logical inport.  Scope this helper
          * route to that port so LRPs sharing a connected prefix do not
          * generate conflicting flows with identical matches. */
+        DECLARE_INPORT_TAG(op) = ACCESS_INPORT_TAG(op_inport);
         if (!op_inport) {
-            ds_put_format(&match, " && inport == %s", op->json_key);
+            ds_put_format(&match, " && " MATCH_INPORT_FMT,
+                          MATCH_INPORT_ARG(op));
         }
         ds_put_format(&match, " && udp.dst == 3784");
         ovn_lflow_add(lflows, op->od, S_ROUTER_IN_IP_ROUTING, priority + 1,
-                      ds_cstr(&match), ds_cstr(&common_actions), lflow_ref,
-                      WITH_HINT(stage_hint));
+                      ds_cstr(&match), ds_cstr(&actions), lflow_ref,
+                      WITH_HINT(stage_hint),
+                      WITH_TAG_INPORT_KEY(op),
+                      WITH_TAG_OUTPORT_SET_KEY(op));
     }
+    ds_destroy(&route_actions);
     ds_destroy(&match);
-    ds_destroy(&common_actions);
     ds_destroy(&actions);
 }
 
@@ -14611,8 +14649,9 @@ build_lrouter_arp_flow(const struct ovn_datapath *od, struct ovn_port *op,
     struct ds match = DS_EMPTY_INITIALIZER;
     struct ds actions = DS_EMPTY_INITIALIZER;
 
+    DECLARE_INPORT_TAG(op) = 0;
     if (op) {
-        ds_put_format(&match, "inport == %s && ", op->json_key);
+        ds_put_format(&match, MATCH_INPORT_FMT " && ", MATCH_INPORT_ARG(op));
     }
 
     ds_put_format(&match, "arp.op == 1 && arp.tpa == %s", ip_address);
@@ -14635,7 +14674,8 @@ build_lrouter_arp_flow(const struct ovn_datapath *od, struct ovn_port *op,
                   eth_addr);
 
     ovn_lflow_add(lflows, od, S_ROUTER_IN_IP_INPUT, priority, ds_cstr(&match),
-                  ds_cstr(&actions), lflow_ref, WITH_HINT(hint));
+                  ds_cstr(&actions), lflow_ref, WITH_HINT(hint),
+                  WITH_TAG_INPORT_KEY(op));
 
     ds_destroy(&match);
     ds_destroy(&actions);
@@ -14664,8 +14704,9 @@ build_lrouter_nd_flow(const struct ovn_datapath *od, struct ovn_port *op,
     struct ds match = DS_EMPTY_INITIALIZER;
     struct ds actions = DS_EMPTY_INITIALIZER;
 
+    DECLARE_INPORT_TAG(op) = 0;
     if (op) {
-        ds_put_format(&match, "inport == %s && ", op->json_key);
+        ds_put_format(&match, MATCH_INPORT_FMT " && ", MATCH_INPORT_ARG(op));
     }
 
     if (sn_ip_address) {
@@ -14697,7 +14738,8 @@ build_lrouter_nd_flow(const struct ovn_datapath *od, struct ovn_port *op,
                   WITH_CTRL_METER(copp_meter_get(COPP_ND_NA,
                                                  od->nbr->copp,
                                                  meter_groups)),
-                  WITH_HINT(hint));
+                  WITH_HINT(hint),
+                  WITH_TAG_INPORT_KEY(op));
 
 
     ds_destroy(&match);
@@ -15584,11 +15626,11 @@ build_neigh_learning_flows_for_lrouter_port(
             /* ARP request to this address should always get learned,
              * so add a priority-110 flow to set
              * REGBIT_LOOKUP_NEIGHBOR_IP_RESULT to 1. */
+            DECLARE_INPORT_TAG(op);
             ds_clear(match);
-            ds_put_format(match,
-                          "inport == %s && arp.spa == %s/%u && "
+            ds_put_format(match, MATCH_INPORT_FMT " && arp.spa == %s/%u && "
                           "arp.tpa == %s && arp.op == 1",
-                          op->json_key,
+                          MATCH_INPORT_ARG(op),
                           op->lrp_networks.ipv4_addrs[i].network_s,
                           op->lrp_networks.ipv4_addrs[i].plen,
                           op->lrp_networks.ipv4_addrs[i].addr_s);
@@ -15602,12 +15644,14 @@ build_neigh_learning_flows_for_lrouter_port(
                               " next;";
             ovn_lflow_add(lflows, op->od, S_ROUTER_IN_LOOKUP_NEIGHBOR, 110,
                           ds_cstr(match), actions_s, lflow_ref,
-                          WITH_HINT(&op->nbrp->header_));
+                          WITH_HINT(&op->nbrp->header_),
+                          WITH_TAG_INPORT_KEY(op));
         }
         ds_clear(match);
+        DECLARE_INPORT_TAG(op);
         ds_put_format(match,
-                      "inport == %s && arp.spa == %s/%u && arp.op == 1",
-                      op->json_key,
+                      MATCH_INPORT_FMT " && arp.spa == %s/%u && arp.op == 1",
+                      MATCH_INPORT_ARG(op),
                       op->lrp_networks.ipv4_addrs[i].network_s,
                       op->lrp_networks.ipv4_addrs[i].plen);
         if (lrp_is_l3dgw(op)) {
@@ -15622,7 +15666,8 @@ build_neigh_learning_flows_for_lrouter_port(
                       " = lookup_arp_ip(inport, arp.spa); ");
         ovn_lflow_add(lflows, op->od, S_ROUTER_IN_LOOKUP_NEIGHBOR, 100,
                       ds_cstr(match), ds_cstr(actions), lflow_ref,
-                      WITH_HINT(&op->nbrp->header_));
+                      WITH_HINT(&op->nbrp->header_),
+                      WITH_TAG_INPORT_KEY(op));
     }
 
     /* Check if we need to learn mac-binding from ND NS. */
@@ -15635,11 +15680,12 @@ build_neigh_learning_flows_for_lrouter_port(
             /* ND NS request to this address should always get learned,
              * so add a priority-110 flow to set
              * REGBIT_LOOKUP_NEIGHBOR_IP_RESULT to 1. */
+            DECLARE_INPORT_TAG(op);
             ds_clear(match);
             ds_put_format(match,
-                          "inport == %s && ip6.src == %s/%u && "
+                          MATCH_INPORT_FMT " && ip6.src == %s/%u && "
                           "nd.target == %s && nd_ns",
-                          op->json_key,
+                          MATCH_INPORT_ARG(op),
                           op->lrp_networks.ipv6_addrs[i].network_s,
                           op->lrp_networks.ipv6_addrs[i].plen,
                           op->lrp_networks.ipv6_addrs[i].addr_s);
@@ -15653,12 +15699,14 @@ build_neigh_learning_flows_for_lrouter_port(
                               " next;";
             ovn_lflow_add(lflows, op->od, S_ROUTER_IN_LOOKUP_NEIGHBOR, 110,
                           ds_cstr(match), actions_s, lflow_ref,
-                          WITH_HINT(&op->nbrp->header_));
+                          WITH_HINT(&op->nbrp->header_),
+                          WITH_TAG_INPORT_KEY(op));
         }
         ds_clear(match);
+        DECLARE_INPORT_TAG(op);
         ds_put_format(match,
-                      "inport == %s && ip6.src == %s/%u && nd_ns",
-                      op->json_key,
+                      MATCH_INPORT_FMT " && ip6.src == %s/%u && nd_ns",
+                      MATCH_INPORT_ARG(op),
                       op->lrp_networks.ipv6_addrs[i].network_s,
                       op->lrp_networks.ipv6_addrs[i].plen);
         if (lrp_is_l3dgw(op)) {
@@ -15673,18 +15721,21 @@ build_neigh_learning_flows_for_lrouter_port(
                       " = lookup_nd_ip(inport, ip6.src); ");
         ovn_lflow_add(lflows, op->od, S_ROUTER_IN_LOOKUP_NEIGHBOR, 100,
                       ds_cstr(match), ds_cstr(actions), lflow_ref,
-                      WITH_HINT(&op->nbrp->header_));
+                      WITH_HINT(&op->nbrp->header_),
+                      WITH_TAG_INPORT_KEY(op));
     }
 
     if (lrp_is_l3dgw(op)) {
+        DECLARE_INPORT_TAG(op);
         ds_clear(match);
-        ds_put_format(match, "inport == %s && (nd_na || nd_ns) && "
+        ds_put_format(match, MATCH_INPORT_FMT " && (nd_na || nd_ns) && "
                              "eth.mcast && "
-                             "!is_chassis_resident(%s)", op->json_key,
+                             "!is_chassis_resident(%s)", MATCH_INPORT_ARG(op),
                              op->cr_port->json_key);
         ovn_lflow_add(lflows, op->od, S_ROUTER_IN_LOOKUP_NEIGHBOR, 120,
                       ds_cstr(match), REGBIT_LOOKUP_NEIGHBOR_RESULT" = 1; "
-                      "next;", lflow_ref, WITH_HINT(&op->nbrp->header_));
+                      "next;", lflow_ref, WITH_HINT(&op->nbrp->header_),
+                      WITH_TAG_INPORT_KEY(op));
     }
 }
 
@@ -15721,9 +15772,10 @@ build_ND_RA_flows_for_lrouter_port(
         return;
     }
 
+    DECLARE_INPORT_TAG(op);
     ds_clear(match);
-    ds_put_format(match, "inport == %s && ip6.dst == ff02::2 && nd_rs",
-                          op->json_key);
+    ds_put_format(match, MATCH_INPORT_FMT " && ip6.dst == ff02::2 && nd_rs",
+                         MATCH_INPORT_ARG(op));
     ds_clear(actions);
 
     const char *mtu_s = smap_get(
@@ -15782,11 +15834,13 @@ build_ND_RA_flows_for_lrouter_port(
                       WITH_CTRL_METER(copp_meter_get(COPP_ND_RA_OPTS,
                                                      op->od->nbr->copp,
                                                      meter_groups)),
-                      WITH_HINT(&op->nbrp->header_));
+                      WITH_HINT(&op->nbrp->header_),
+                      WITH_TAG_INPORT_KEY(op));
         ds_clear(actions);
         ds_clear(match);
-        ds_put_format(match, "inport == %s && ip6.dst == ff02::2 && "
-                      "nd_ra && "REGBIT_ND_RA_OPTS_RESULT, op->json_key);
+        ds_put_format(match, MATCH_INPORT_FMT " && ip6.dst == ff02::2 && "
+                      "nd_ra && "REGBIT_ND_RA_OPTS_RESULT,
+                      MATCH_INPORT_ARG(op));
 
         char ip6_str[INET6_ADDRSTRLEN + 1];
         struct in6_addr lla;
@@ -15800,7 +15854,8 @@ build_ND_RA_flows_for_lrouter_port(
                       op->lrp_networks.ea_s, ip6_str);
         ovn_lflow_add(lflows, op->od, S_ROUTER_IN_ND_RA_RESPONSE, 50,
                       ds_cstr(match), ds_cstr(actions), lflow_ref,
-                      WITH_HINT(&op->nbrp->header_));
+                      WITH_HINT(&op->nbrp->header_),
+                      WITH_TAG_INPORT_KEY(op));
     }
 }
 
@@ -16118,34 +16173,39 @@ build_arp_resolve_flows_for_lrp(struct ovn_port *op,
      * The packet is still in peer's logical pipeline. So the match
      * should be on peer's outport. */
     if (op->peer && op->nbrp->peer) {
+        struct ovn_port *peer = op->peer;
         if (op->lrp_networks.n_ipv4_addrs) {
+            DECLARE_OUTPORT_TAG(peer);
             ds_clear(match);
-            ds_put_format(match, "outport == %s && "
+            ds_put_format(match, MATCH_OUTPORT_FMT " && "
                           REG_NEXT_HOP_IPV4 "== ",
-                          op->peer->json_key);
+                          MATCH_OUTPORT_ARG(peer));
             op_put_v4_networks(match, op, false);
 
             ds_clear(actions);
             ds_put_format(actions, "eth.dst = %s; next;",
                           op->lrp_networks.ea_s);
-            ovn_lflow_add(lflows, op->peer->od, S_ROUTER_IN_ARP_RESOLVE, 100,
+            ovn_lflow_add(lflows, peer->od, S_ROUTER_IN_ARP_RESOLVE, 100,
                           ds_cstr(match), ds_cstr(actions), lflow_ref,
-                          WITH_HINT(&op->nbrp->header_));
+                          WITH_HINT(&op->nbrp->header_),
+                          WITH_TAG_OUTPORT_KEY(peer));
         }
 
         if (op->lrp_networks.n_ipv6_addrs) {
+            DECLARE_OUTPORT_TAG(peer);
             ds_clear(match);
-            ds_put_format(match, "outport == %s && "
+            ds_put_format(match, MATCH_OUTPORT_FMT " && "
                           REG_NEXT_HOP_IPV6 " == ",
-                          op->peer->json_key);
+                          MATCH_OUTPORT_ARG(peer));
             op_put_v6_networks(match, op);
 
             ds_clear(actions);
             ds_put_format(actions, "eth.dst = %s; next;",
                           op->lrp_networks.ea_s);
-            ovn_lflow_add(lflows, op->peer->od, S_ROUTER_IN_ARP_RESOLVE, 100,
+            ovn_lflow_add(lflows, peer->od, S_ROUTER_IN_ARP_RESOLVE, 100,
                           ds_cstr(match), ds_cstr(actions), lflow_ref,
-                          WITH_HINT(&op->nbrp->header_));
+                          WITH_HINT(&op->nbrp->header_),
+                          WITH_TAG_OUTPORT_KEY(peer));
         }
     }
 
@@ -16160,8 +16220,9 @@ build_arp_resolve_flows_for_lrp(struct ovn_port *op,
              * on this node, we will redirect the packet to gateway
              * chassis, by setting destination mac router port mac.*/
             ds_clear(match);
-            ds_put_format(match, "outport == %s && "
-                          "!is_chassis_resident(%s)", op->json_key,
+            DECLARE_OUTPORT_TAG(op);
+            ds_put_format(match, MATCH_OUTPORT_FMT " && "
+                          "!is_chassis_resident(%s)", MATCH_OUTPORT_ARG(op),
                           op->cr_port->json_key);
             ds_clear(actions);
             ds_put_format(actions, "eth.dst = %s; next;",
@@ -16169,28 +16230,35 @@ build_arp_resolve_flows_for_lrp(struct ovn_port *op,
 
             ovn_lflow_add(lflows, op->od, S_ROUTER_IN_ARP_RESOLVE, 50,
                           ds_cstr(match), ds_cstr(actions), lflow_ref,
-                          WITH_HINT(&op->nbrp->header_));
+                          WITH_HINT(&op->nbrp->header_),
+                          WITH_TAG_OUTPORT_KEY(op));
         }
     }
 }
 
 static void
 build_routing_protocols_redirect_rule__(
-        const char *s_addr, const char *redirect_port_name, int protocol_port,
+        const char *s_addr, const struct ovn_port *redirect_port,
+        int protocol_port,
         const char *proto, bool is_ipv6, struct ovn_port *ls_peer,
         struct lflow_table *lflows, struct ds *match, struct ds *actions,
         struct lflow_ref *lflow_ref, bool clone)
 {
     int ip_ver = is_ipv6 ? 6 : 4;
     ds_clear(actions);
+    DECLARE_SET_OUTPORT_TAG(out_port);
+    const struct ovn_port *out_port;
     if (clone) {
+        out_port = ls_peer;
         ds_put_format(actions,
-                      "clone { outport = \"%s\"; output; }; "
-                      "outport = %s; output;",
-                      redirect_port_name, ls_peer->json_key);
+                      "clone { outport = %s; output; }; "
+                      SET_OUTPORT_FMT "; output;",
+                      redirect_port->json_key,
+                      SET_OUTPORT_ARG(out_port));
     } else {
-        ds_put_format(actions, "outport = \"%s\"; output;",
-                      redirect_port_name);
+        out_port = redirect_port;
+        ds_put_format(actions, SET_OUTPORT_FMT "; output;",
+                      SET_OUTPORT_ARG(out_port));
     }
 
     /* Redirect packets in the input pipeline destined for LR's IP
@@ -16202,7 +16270,8 @@ build_routing_protocols_redirect_rule__(
     ovn_lflow_add(lflows, ls_peer->od, S_SWITCH_IN_L2_LKUP, 100,
                   ds_cstr(match),
                   ds_cstr(actions),
-                  lflow_ref);
+                  lflow_ref,
+                  WITH_TAG_OUTPORT_SET_KEY(out_port));
 
     /* To accomodate "peer" nature of the routing daemons, redirect also
      * replies to the daemons' client requests. */
@@ -16212,25 +16281,27 @@ build_routing_protocols_redirect_rule__(
     ovn_lflow_add(lflows, ls_peer->od, S_SWITCH_IN_L2_LKUP, 100,
                   ds_cstr(match),
                   ds_cstr(actions),
-                  lflow_ref);
+                  lflow_ref,
+                  WITH_TAG_OUTPORT_SET_KEY(out_port));
 }
 
 static void
 apply_routing_protocols_redirect__(
-        const char *s_addr, const char *redirect_port_name, int protocol_flags,
-        bool is_ipv6, struct ovn_port *ls_peer, struct lflow_table *lflows,
+        const char *s_addr, const struct ovn_port *redirect_port,
+        int protocol_flags, bool is_ipv6,
+        struct ovn_port *ls_peer, struct lflow_table *lflows,
         struct ds *match, struct ds *actions, struct lflow_ref *lflow_ref,
         bool clone_bfd_traffic)
 {
     if (protocol_flags & REDIRECT_BGP) {
-        build_routing_protocols_redirect_rule__(s_addr, redirect_port_name,
+        build_routing_protocols_redirect_rule__(s_addr, redirect_port,
                                                 179, "tcp", is_ipv6, ls_peer,
                                                 lflows, match, actions,
                                                 lflow_ref, false);
     }
 
     if (protocol_flags & REDIRECT_BFD) {
-        build_routing_protocols_redirect_rule__(s_addr, redirect_port_name,
+        build_routing_protocols_redirect_rule__(s_addr, redirect_port,
                                                 3784, "udp", is_ipv6, ls_peer,
                                                 lflows, match, actions,
                                                 lflow_ref, clone_bfd_traffic);
@@ -16239,10 +16310,11 @@ apply_routing_protocols_redirect__(
     /* Because the redirected port shares IP and MAC addresses with the LRP,
      * special consideration needs to be given to the signaling protocols. */
     ds_clear(actions);
+    DECLARE_SET_OUTPORT_TAG(ls_peer);
     ds_put_format(actions,
-                 "clone { outport = \"%s\"; output; }; "
-                 "outport = %s; output;",
-                  redirect_port_name, ls_peer->json_key);
+                  "clone { outport = %s; output; }; "
+                  SET_OUTPORT_FMT "; output;",
+                  redirect_port->json_key, SET_OUTPORT_ARG(ls_peer));
     if (is_ipv6) {
         /* Ensure that redirect port receives copy of NA messages destined to
          * its IP.*/
@@ -16251,7 +16323,8 @@ apply_routing_protocols_redirect__(
         ovn_lflow_add(lflows, ls_peer->od, S_SWITCH_IN_L2_LKUP, 100,
                       ds_cstr(match),
                       ds_cstr(actions),
-                      lflow_ref);
+                      lflow_ref,
+                      WITH_TAG_OUTPORT_SET_KEY(ls_peer));
     } else {
         /* Ensure that redirect port receives copy of ARP replies destined to
          * its IP */
@@ -16260,7 +16333,8 @@ apply_routing_protocols_redirect__(
         ovn_lflow_add(lflows, ls_peer->od, S_SWITCH_IN_L2_LKUP, 100,
                       ds_cstr(match),
                       ds_cstr(actions),
-                      lflow_ref);
+                      lflow_ref,
+                      WITH_TAG_OUTPORT_SET_KEY(ls_peer));
     }
 }
 
@@ -16367,14 +16441,14 @@ build_lrouter_routing_protocol_redirect(
      * option.*/
     for (size_t i = 0; i < op->lrp_networks.n_ipv4_addrs; i++) {
         const char *ip_s = op->lrp_networks.ipv4_addrs[i].addr_s;
-        apply_routing_protocols_redirect__(ip_s, redirect_port_name,
+        apply_routing_protocols_redirect__(ip_s, lsp_in_peer,
                                            redirected_protocols, false,
                                            op->peer, lflows, match, actions,
                                            lflow_ref, clone_bfd_traffic);
     }
     for (size_t i = 0; i < op->lrp_networks.n_ipv6_addrs; i++) {
         const char *ip_s = op->lrp_networks.ipv6_addrs[i].addr_s;
-        apply_routing_protocols_redirect__(ip_s, redirect_port_name,
+        apply_routing_protocols_redirect__(ip_s, lsp_in_peer,
                                            redirected_protocols, true,
                                            op->peer, lflows, match, actions,
                                            lflow_ref, clone_bfd_traffic);
@@ -16383,29 +16457,33 @@ build_lrouter_routing_protocol_redirect(
     /* Drop ARP replies and IPv6 RA/NA packets originating from
      * 'routing-protocol-redirect' LSP. As this port shares IP and MAC
      * addresses with LRP, we don't want to create duplicates.*/
+    DECLARE_INPORT_TAG(lsp_in_peer);
     ds_clear(match);
-    ds_put_format(match, "inport == \"%s\" && arp.op == 2",
-                  redirect_port_name);
+    ds_put_format(match, MATCH_INPORT_FMT " && arp.op == 2",
+                  MATCH_INPORT_ARG(lsp_in_peer));
     ovn_lflow_add(lflows, op->peer->od, S_SWITCH_IN_CHECK_PORT_SEC, 80,
                   ds_cstr(match),
                   REGBIT_PORT_SEC_DROP " = 1; next;",
-                  lflow_ref);
+                  lflow_ref,
+                  WITH_TAG_INPORT_KEY(lsp_in_peer));
 
     ds_clear(match);
-    ds_put_format(match, "inport == \"%s\" && nd_na",
-                  redirect_port_name);
+    ds_put_format(match, MATCH_INPORT_FMT " && nd_na",
+                  MATCH_INPORT_ARG(lsp_in_peer));
     ovn_lflow_add(lflows, op->peer->od, S_SWITCH_IN_CHECK_PORT_SEC, 80,
                   ds_cstr(match),
                   REGBIT_PORT_SEC_DROP " = 1; next;",
-                  lflow_ref);
+                  lflow_ref,
+                  WITH_TAG_INPORT_KEY(lsp_in_peer));
 
     ds_clear(match);
-    ds_put_format(match, "inport == \"%s\" && nd_ra",
-                  redirect_port_name);
+    ds_put_format(match, MATCH_INPORT_FMT " && nd_ra",
+                  MATCH_INPORT_ARG(lsp_in_peer));
     ovn_lflow_add(lflows, op->peer->od, S_SWITCH_IN_CHECK_PORT_SEC, 80,
                   ds_cstr(match),
                   REGBIT_PORT_SEC_DROP " = 1; next;",
-                  lflow_ref);
+                  lflow_ref,
+                  WITH_TAG_INPORT_KEY(lsp_in_peer));
 }
 
 /* This function adds ARP resolve flows related to a LSP. */
@@ -16455,17 +16533,19 @@ build_arp_resolve_flows_for_lsp(
                         continue;
                     }
 
+                    DECLARE_OUTPORT_TAG(peer);
                     ds_clear(match);
-                    ds_put_format(match, "outport == %s && "
+                    ds_put_format(match, MATCH_OUTPORT_FMT " && "
                                   REG_NEXT_HOP_IPV4 " == %s",
-                                  peer->json_key, ip_s);
+                                  MATCH_OUTPORT_ARG(peer), ip_s);
 
                     ds_clear(actions);
                     ds_put_format(actions, "eth.dst = %s; next;", ea_s);
                     ovn_lflow_add(lflows, peer->od, S_ROUTER_IN_ARP_RESOLVE,
                                   100, ds_cstr(match), ds_cstr(actions),
                                   op->lflow_ref,
-                                  WITH_HINT(&op->nbsp->header_));
+                                  WITH_HINT(&op->nbsp->header_),
+                                  WITH_TAG_OUTPORT_KEY(peer));
                 }
             }
 
@@ -16484,17 +16564,19 @@ build_arp_resolve_flows_for_lsp(
                         continue;
                     }
 
+                    DECLARE_OUTPORT_TAG(peer);
                     ds_clear(match);
-                    ds_put_format(match, "outport == %s && "
+                    ds_put_format(match, MATCH_OUTPORT_FMT " && "
                                   REG_NEXT_HOP_IPV6 " == %s",
-                                  peer->json_key, ip_s);
+                                  MATCH_OUTPORT_ARG(peer), ip_s);
 
                     ds_clear(actions);
                     ds_put_format(actions, "eth.dst = %s; next;", ea_s);
                     ovn_lflow_add(lflows, peer->od, S_ROUTER_IN_ARP_RESOLVE,
                                   100, ds_cstr(match), ds_cstr(actions),
                                   op->lflow_ref,
-                                  WITH_HINT(&op->nbsp->header_));
+                                  WITH_HINT(&op->nbsp->header_),
+                                  WITH_TAG_OUTPORT_KEY(peer));
                 }
             }
         }
@@ -16527,10 +16609,11 @@ build_arp_resolve_flows_for_lsp(
             }
 
             if (router_port->lrp_networks.n_ipv4_addrs) {
+                DECLARE_OUTPORT_TAG(peer);
                 ds_clear(match);
-                ds_put_format(match, "outport == %s && "
+                ds_put_format(match, MATCH_OUTPORT_FMT " && "
                               REG_NEXT_HOP_IPV4 " == ",
-                              peer->json_key);
+                              MATCH_OUTPORT_ARG(peer));
                 op_put_v4_networks(match, router_port, false);
 
                 ds_clear(actions);
@@ -16538,14 +16621,16 @@ build_arp_resolve_flows_for_lsp(
                                           router_port->lrp_networks.ea_s);
                 ovn_lflow_add(lflows, peer->od, S_ROUTER_IN_ARP_RESOLVE, 100,
                               ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                              WITH_HINT(&op->nbsp->header_));
+                              WITH_HINT(&op->nbsp->header_),
+                              WITH_TAG_OUTPORT_KEY(peer));
             }
 
             if (router_port->lrp_networks.n_ipv6_addrs) {
+                DECLARE_OUTPORT_TAG(peer);
                 ds_clear(match);
-                ds_put_format(match, "outport == %s && "
+                ds_put_format(match, MATCH_OUTPORT_FMT " && "
                               REG_NEXT_HOP_IPV6 " == ",
-                              peer->json_key);
+                              MATCH_OUTPORT_ARG(peer));
                 op_put_v6_networks(match, router_port);
 
                 ds_clear(actions);
@@ -16553,7 +16638,8 @@ build_arp_resolve_flows_for_lsp(
                               router_port->lrp_networks.ea_s);
                 ovn_lflow_add(lflows, peer->od, S_ROUTER_IN_ARP_RESOLVE, 100,
                               ds_cstr(match), ds_cstr(actions), op->lflow_ref,
-                              WITH_HINT(&op->nbsp->header_));
+                              WITH_HINT(&op->nbsp->header_),
+                              WITH_TAG_OUTPORT_KEY(peer));
             }
         }
     }
@@ -16979,9 +17065,10 @@ build_ecmp_stateful_egr_flows_for_lrouter_port(
     struct ds *match,  struct ds *actions,
     struct lflow_ref *lflow_ref)
 {
+    DECLARE_OUTPORT_TAG(op);
     ds_clear(match);
     ds_put_format(match, REGBIT_NEEDS_ECMP_STATEFUL_COMMIT " == 1 && ip && "
-                  "outport == %s", op->json_key);
+                  MATCH_OUTPORT_FMT, MATCH_OUTPORT_ARG(op));
 
     ds_clear(actions);
     ds_put_format(actions,
@@ -16990,7 +17077,8 @@ build_ecmp_stateful_egr_flows_for_lrouter_port(
                   "output;",
                   op->sb->tunnel_key);
     ovn_lflow_add(lflows, op->od, S_ROUTER_IN_ECMP_STATEFUL_EGR, 100,
-                  ds_cstr(match), ds_cstr(actions), lflow_ref);
+                  ds_cstr(match), ds_cstr(actions), lflow_ref,
+                  WITH_TAG_OUTPORT_KEY(op));
 }
 
 static void
@@ -19506,10 +19594,11 @@ build_routable_flows_for_router_port(
             (router_port->od->is_gw_router || router_port->cr_port)) {
 
             for (size_t k = 0; k < ra.n_addrs; k++) {
+                DECLARE_OUTPORT_TAG(router_port);
                 ds_clear(match);
-                ds_put_format(match, "outport == %s && "
+                ds_put_format(match, MATCH_OUTPORT_FMT " && "
                               REG_NEXT_HOP_IPV4" == {",
-                              router_port->json_key);
+                              MATCH_OUTPORT_ARG(router_port));
                 bool first = true;
                 for (size_t j = 0; j < ra.laddrs[k].n_ipv4_addrs; j++) {
                     if (!first) {
@@ -19525,7 +19614,8 @@ build_routable_flows_for_router_port(
                               ra.laddrs[k].ea_s);
                 ovn_lflow_add(lflows, router_port->od, S_ROUTER_IN_ARP_RESOLVE,
                               100, ds_cstr(match), ds_cstr(actions),
-                              lrp->stateful_lflow_ref);
+                              lrp->stateful_lflow_ref,
+                              WITH_TAG_OUTPORT_KEY(router_port));
             }
         }
     }
