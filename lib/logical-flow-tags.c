@@ -199,13 +199,43 @@ ovn_lflow_tags_put_port_key_spans(
     ds_put_cstr(out, text);
 }
 
+static bool
+ovn_lflow_tags_validate_key(const char *text OVS_UNUSED,
+                            const char *field OVS_UNUSED,
+                            uint32_t key OVS_UNUSED)
+{
+#ifdef OVN_LFLOW_VALIDATE_TAGS
+    const char *first = strstr(text, field);
+    if (key) {
+        return first && !strstr(first + strlen(field), field);
+    } else {
+        return !first;
+    }
+#else
+    return true;
+#endif
+}
+
 bool
-ovn_lflow_tags_validate(const struct ovn_lflow_tags *tags)
+ovn_lflow_tags_validate(const struct ovn_lflow_tags *tags,
+                        const char *match, const char *actions)
 {
     uint32_t inport_key = ovn_lflow_tags_key_get(tags, LFLOW_TAG_INPORT_KEY);
     uint32_t outport_key = ovn_lflow_tags_key_get(tags, LFLOW_TAG_OUTPORT_KEY);
 
-    return !tags->io_port || (!inport_key && !outport_key);
+    if (tags->io_port && (inport_key || outport_key)) {
+        return false;
+    }
+
+    uint32_t inport_set_key =
+        ovn_lflow_tags_key_get(tags, LFLOW_TAG_INPORT_SET_KEY);
+    uint32_t outport_set_key =
+        ovn_lflow_tags_key_get(tags, LFLOW_TAG_OUTPORT_SET_KEY);
+
+    return ovn_lflow_tags_validate_key(match, "__inport", inport_key) &&
+        ovn_lflow_tags_validate_key(match, "__outport", outport_key) &&
+        ovn_lflow_tags_validate_key(actions, "__inport", inport_set_key) &&
+        ovn_lflow_tags_validate_key(actions, "__outport", outport_set_key);
 }
 
 void

@@ -988,7 +988,8 @@ lflow_table_add_lflow__(struct lflow_table *lflow_table,
 void
 lflow_table_add_lflow(struct lflow_table_add_args *args)
 {
-    ovs_assert(ovn_lflow_tags_validate(&args->tags));
+    ovs_assert(ovn_lflow_tags_validate(&args->tags, args->match,
+                                       args->actions));
 
     /* It is invalid for both args->dp_bitmap and args->sdp to be
      * Non-NULL. We favor the non-NULL args->dp_bitmap over the

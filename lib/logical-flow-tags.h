@@ -118,7 +118,9 @@ void ovn_lflow_tags_put_port_key_spans(
     struct ds *, const char *text, const struct ovn_lflow_port_key_spans *,
     const char *(*lookup_port_by_key)(const void *arg, uint32_t key),
     const void *lookup_arg);
-bool ovn_lflow_tags_validate(const struct ovn_lflow_tags *);
+bool ovn_lflow_tags_validate(const struct ovn_lflow_tags *,
+                             const char *match,
+                             const char *actions);
 void ovn_lflow_tags_destroy(struct ovn_lflow_tags *);
 
 #endif /* LOGICAL_FLOW_TAGS_H */

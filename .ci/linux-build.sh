@@ -11,7 +11,7 @@ fi
 ARCH=${ARCH:-$(uname -m)}
 USE_SPARSE=${USE_SPARSE:-"yes"}
 COMMON_CFLAGS=""
-OVN_CFLAGS=""
+OVN_CFLAGS="-DOVN_LFLOW_VALIDATE_TAGS"
 OPTS="$OPTS --enable-Werror"
 JOBS=${JOBS:-"-j4"}
 RECHECK=${RECHECK:-"no"}
