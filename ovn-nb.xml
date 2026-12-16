@@ -3499,8 +3499,10 @@ or
 
     <column name="export_tables">
       Export static routes from these logical router tables to this VRF.
-      The output port must belong to <ref column="export_ports"/> and
-      redistribution of static routes must be enabled for that port.
+      For discard routes, only the table must match and the router must
+      enable discard redistribution.  For other static routes, the output
+      port must belong to <ref column="export_ports"/> and static
+      redistribution must be enabled for that port.
       An empty set exports no static routes.
       Use <code>main</code> to select the default OVN route table.
       Empty strings select no table.
@@ -3929,8 +3931,17 @@ or
 
         <p>
           If <code>static</code> is in the list then northd will synchronize
-          all <ref table="Logical_Router_Static_Route"/> to the southbound
+          non-discard static routes to the southbound
           <ref table="Advertised_Route" db="OVN_Southbound"/> table.
+        </p>
+
+        <p>
+          The <code>discard</code> token enables redistribution of static
+          routes with <code>nexthop=discard</code>.  This router-only setting
+          creates one advertisement per prefix without a logical port.
+          The controller exports it to the implicit router VRF or to the
+          local explicit VRFs whose <ref table="Dynamic_Routing_VRF"
+          column="export_tables"/> include the route's table.
         </p>
 
         <p>
@@ -5176,8 +5187,13 @@ or
 
         <p>
           If <code>static</code> is in the list then northd will synchronize
-          all <ref table="Logical_Router_Static_Route"/> to the southbound
+          non-discard static routes to the southbound
           <ref table="Advertised_Route" db="OVN_Southbound"/> table.
+        </p>
+
+        <p>
+          The <code>discard</code> token has no effect on a router port.
+          Configure discard redistribution on the logical router.
         </p>
 
         <p>

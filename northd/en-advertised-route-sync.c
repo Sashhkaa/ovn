@@ -36,8 +36,7 @@ struct ar_entry {
 
     const struct ovn_datapath *od;       /* Datapath the route is
                                           * advertised on. */
-    const struct ovn_port *op;           /* Port the route is advertised
-                                          * on. */
+    const struct ovn_port *op;           /* NULL for discard routes. */
     char *ip_prefix;
     const struct ovn_port *tracked_port; /* If set, the port whose chassis
                                           * advertises this route with a
@@ -54,6 +53,23 @@ struct ar_entry {
     bool has_ungated_lb;
     struct sset health_checks;
 };
+
+static uint32_t
+ar_entry_hash(const struct sbrec_datapath_binding *sb_db,
+              const struct sbrec_port_binding *logical_port,
+              const char *ip_prefix,
+              const struct sbrec_port_binding *tracked_port)
+{
+    uint32_t hash = uuid_hash(&sb_db->header_.uuid);
+    if (logical_port) {
+        hash = hash_string(logical_port->logical_port, hash);
+    }
+    hash = hash_string(ip_prefix, hash);
+    if (tracked_port) {
+        hash = hash_string(tracked_port->logical_port, hash);
+    }
+    return hash;
+}
 
 /* Add a new entries to the to-be-advertised routes.
  * Takes ownership of ip_prefix. */
@@ -73,12 +89,9 @@ ar_entry_add_nocopy(struct hmap *routes, const struct ovn_datapath *od,
     route_e->has_non_lb_contributor = source != ROUTE_SOURCE_LB;
     hmapx_init(&route_e->vrfs);
     sset_init(&route_e->health_checks);
-    uint32_t hash = uuid_hash(&od->sdp->sb_dp->header_.uuid);
-    hash = hash_string(op->sb->logical_port, hash);
-    hash = hash_string(ip_prefix, hash);
-    if (tracked_port) {
-        hash = hash_string(tracked_port->sb->logical_port, hash);
-    }
+    uint32_t hash = ar_entry_hash(od->sdp->sb_dp, op ? op->sb : NULL,
+                                  ip_prefix, tracked_port
+                                  ? tracked_port->sb : NULL);
     hmap_insert(routes, &route_e->hmap_node, hash);
 
     return route_e;
@@ -104,22 +117,15 @@ ar_entry_find(struct hmap *route_map,
               const struct sbrec_port_binding *tracked_port)
 {
     struct ar_entry *route_e;
-    uint32_t hash;
-
-    hash = uuid_hash(&sb_db->header_.uuid);
-    hash = hash_string(logical_port->logical_port, hash);
-    hash = hash_string(ip_prefix, hash);
-    if (tracked_port) {
-        hash = hash_string(tracked_port->logical_port, hash);
-    }
+    uint32_t hash = ar_entry_hash(sb_db, logical_port, ip_prefix,
+                                  tracked_port);
 
     HMAP_FOR_EACH_WITH_HASH (route_e, hmap_node, hash, route_map) {
         if (!uuid_equals(&sb_db->header_.uuid,
                          &route_e->od->sdp->sb_dp->header_.uuid)) {
             continue;
         }
-        if (!uuid_equals(&logical_port->header_.uuid,
-                         &route_e->op->sb->header_.uuid)) {
+        if (logical_port != (route_e->op ? route_e->op->sb : NULL)) {
             continue;
         }
         if (strcmp(ip_prefix, route_e->ip_prefix)) {
@@ -1311,12 +1317,16 @@ add_static_export_vrfs(struct ar_entry *entry, const struct parsed_route *route,
                      struct nbrec_logical_router_static_route, header_);
     const struct sbrec_datapath_binding *dp = route->od->sdp->sb_dp;
     uint32_t hash = hash_string(sr->route_table, dp->tunnel_key);
-    union ovsdb_atom key = { .uuid = route->out_port->sb->header_.uuid };
+    union ovsdb_atom key;
+    if (!route->is_discard_route) {
+        key.uuid = route->out_port->sb->header_.uuid;
+    }
     struct vrf_table_export *e;
     HMAP_FOR_EACH_WITH_HASH (e, node, hash, by_table) {
         if (e->dp == dp && !strcmp(e->table, sr->route_table) &&
-            ovsdb_datum_find_key(sbrec_dynamic_routing_vrf_get_export_ports(
-                e->vrf, OVSDB_TYPE_UUID), &key, OVSDB_TYPE_UUID, NULL)) {
+            (route->is_discard_route ||
+             ovsdb_datum_find_key(sbrec_dynamic_routing_vrf_get_export_ports(
+                 e->vrf, OVSDB_TYPE_UUID), &key, OVSDB_TYPE_UUID, NULL))) {
             hmapx_add(&entry->vrfs, e->vrf);
         }
     }
@@ -1338,16 +1348,20 @@ advertised_route_table_sync(
     /* First build the set of non-dynamic routes that need sync-ing. */
     const struct parsed_route *route;
     HMAP_FOR_EACH (route, key_node, routes) {
-        if (route->is_discard_route) {
-            continue;
-        }
-
         if (!route->dynamic_routing_advertise) {
             continue;
         }
 
-        if (!should_advertise_route(route->od, route->out_port,
-                                    route->source)) {
+        /* Discard routes have no output port.  Only the router's
+         * redistribution policy applies to them. */
+        if (route->is_discard_route) {
+            if (!route->od->dynamic_routing ||
+                !drr_mode_DISCARD_is_set(
+                    route->od->dynamic_routing_redistribute)) {
+                continue;
+            }
+        } else if (!should_advertise_route(route->od, route->out_port,
+                                           route->source)) {
             continue;
         }
 
@@ -1359,7 +1373,8 @@ advertised_route_table_sync(
             route->tracked_port ? route->tracked_port->sb : NULL;
         char *ip_prefix = normalize_v46_prefix(&route->prefix, route->plen);
         struct ar_entry *entry = ar_entry_find(
-            &sync_routes, route->od->sdp->sb_dp, route->out_port->sb,
+            &sync_routes, route->od->sdp->sb_dp,
+            route->out_port ? route->out_port->sb : NULL,
             ip_prefix, tracked_port);
         if (entry) {
             free(ip_prefix);
@@ -1372,7 +1387,7 @@ advertised_route_table_sync(
         if (!route->od->sdp->sb_dp->n_dynamic_routing_vrfs) {
             continue;
         }
-        if (route->source == ROUTE_SOURCE_STATIC) {
+        if (route->is_discard_route || route->source == ROUTE_SOURCE_STATIC) {
             add_static_export_vrfs(entry, route, &vrfs_by_table);
         } else if (route->source == ROUTE_SOURCE_CONNECTED) {
             add_connected_export_vrfs(entry, route->out_port->sb,
@@ -1421,7 +1436,9 @@ advertised_route_table_sync(
         const struct sbrec_advertised_route *sr =
             sbrec_advertised_route_insert(ovnsb_txn);
         sbrec_advertised_route_set_datapath(sr, route_e->od->sdp->sb_dp);
-        sbrec_advertised_route_set_logical_port(sr, route_e->op->sb);
+        if (route_e->op) {
+            sbrec_advertised_route_set_logical_port(sr, route_e->op->sb);
+        }
         sbrec_advertised_route_set_ip_prefix(sr, route_e->ip_prefix);
         if (route_e->tracked_port && route_e->tracked_port->sb) {
             sbrec_advertised_route_set_tracked_port(sr,

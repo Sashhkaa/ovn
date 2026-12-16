@@ -937,6 +937,10 @@ parse_dynamic_routing_redistribute(
             out |= DRRM_CONNECTED | DRRM_CONNECTED_AS_HOST;
             continue;
         }
+        if (!strcmp(token, "discard")) {
+            out |= DRRM_DISCARD;
+            continue;
+        }
         if (!strcmp(token, "static")) {
             out |= DRRM_STATIC;
             continue;
