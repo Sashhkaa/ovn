@@ -1,5 +1,9 @@
 OVN v26.09.0 - Sep 18 2026
 --------------------------
+   - Logical routers can redistribute discard routes by adding "discard"
+     to options:dynamic-routing-redistribute.  Upgrade all controllers
+     before enabling this option, as these advertisements have no logical
+     port.
    - ovn-controller: Added the "ovn-chassis-preserve-other-config" option
      in Open_vSwitch external-ids to preserve Chassis other_config during
      rolling upgrades of replicated gateways.

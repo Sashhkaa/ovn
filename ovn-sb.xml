@@ -5655,7 +5655,8 @@ tcp.flags = RST;
 
     <column name="logical_port">
       This is the <ref table="Port_Binding"/> that the router will send packets
-      out that are received for the below prefix.
+      out that are received for the below prefix.  Discard advertisements
+      leave this column empty and require no port locality check.
     </column>
 
     <column name="ip_prefix">
@@ -5664,8 +5665,9 @@ tcp.flags = RST;
 
     <column name="vrfs">
       Explicit VRFs selected by <code>ovn-northd</code> for this
-      advertisement.  Each contributing static route selects VRFs by
-      export port and table.  Connected subnets select VRFs by export
+      advertisement.  Discard routes select VRFs by export table alone.
+      Other static routes select VRFs by export port and table.
+      Connected subnets select VRFs by export
       port alone.  The set includes all VRFs selected by any contributor.
       An empty set selects no explicit VRFs.  A datapath without explicit
       VRFs uses its implicit router VRF.

@@ -160,7 +160,8 @@ build_lb_route_gates(struct hmap *gates,
         if (!route_is_distributed_lb(route)) {
             continue;
         }
-        if (!route->tracked_port || !route_has_health_checks(route)) {
+        if (!route->logical_port || !route->tracked_port ||
+            !route_has_health_checks(route)) {
             continue;
         }
         if (!route_advertising_port_is_local(
@@ -859,15 +860,23 @@ route_run(struct route_ctx_in *r_ctx_in,
             continue;
         }
 
-        if (!route_advertising_port_is_local(
-                route, r_ctx_in->sbrec_port_binding_by_name,
-                r_ctx_in->chassis)) {
-            sset_add(r_ctx_out->tracked_ports_remote,
+        /* Router-wide discard advertisements have no port to track. */
+        if (route->logical_port) {
+            if (!route_advertising_port_is_local(
+                    route, r_ctx_in->sbrec_port_binding_by_name,
+                    r_ctx_in->chassis)) {
+                sset_add(r_ctx_out->tracked_ports_remote,
+                         route->logical_port->logical_port);
+                continue;
+            }
+            sset_add(r_ctx_out->tracked_ports_local,
                      route->logical_port->logical_port);
+        } else if (route->tracked_port ||
+                   sbrec_advertised_route_get_logical_port(
+                       route, OVSDB_TYPE_UUID)->n) {
+            /* An unresolved Port_Binding reference is not a discard. */
             continue;
         }
-        sset_add(r_ctx_out->tracked_ports_local,
-                 route->logical_port->logical_port);
 
         bool distributed_lb = route_is_distributed_lb(route);
 

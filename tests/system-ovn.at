@@ -16314,6 +16314,10 @@ check ovn-nbctl lr-add r -- ls-add ext \
     -- lsp-add-router-port ext ext-r gw
 OVS_WAIT_UNTIL([ip link show ovnvrf1800])
 wait_row_count Advertised_Route 0
+check ovn-nbctl set Logical_Router r options:dynamic-routing-redistribute=discard \
+    -- --route-table=red lr-route-add r 198.51.100.0/24 discard
+OVN_ROUTE_EQUAL([ovnvrf1800], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+
 check ip route add 203.0.113.0/24 via 192.0.2.2 dev lo onlink \
     vrf ovnvrf1800 proto zebra
 wait_row_count Learned_Route 1
@@ -16335,6 +16339,13 @@ check ovn-nbctl set Dynamic_Routing_VRF "$blue" \
 OVS_WAIT_UNTIL([ip -d link show ovn-blue | grep -q 'vrf table 1802'])
 check ovn-nbctl set Dynamic_Routing_VRF "$blue" table_id=1803
 OVS_WAIT_UNTIL([ip -d link show ovn-blue | grep -q 'vrf table 1803'])
+
+# Only the matching VRF receives the discard route, without export ports.
+check ovn-nbctl set Dynamic_Routing_VRF "$blue" export_tables=red
+OVN_ROUTE_EQUAL([ovn-blue], [blackhole 198.51.100.0/24 proto ovn metric 1000])
+OVN_ROUTE_EQUAL([ovnvrf1801], [])
+check ovn-nbctl --route-table=red lr-route-del r 198.51.100.0/24
+OVN_ROUTE_EQUAL([ovn-blue], [])
 
 # Select static contributors by both table and port.
 red=$(ovn-nbctl --bare --columns=_uuid find Dynamic_Routing_VRF table_id=1801)

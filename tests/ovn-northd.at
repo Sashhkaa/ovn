@@ -26053,6 +26053,46 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Redistribute discard routes without a logical port])
+AT_KEYWORDS([dynamic-routing multi-vrf])
+ovn_start
+
+check ovn-nbctl --wait=sb lr-add r \
+    -- set Logical_Router r options:dynamic-routing=true \
+        options:dynamic-routing-redistribute=static \
+    -- lrp-add r p1 00:00:00:00:00:01 192.0.2.1/24 \
+    -- lrp-add r p2 00:00:00:00:00:02 198.51.100.1/24 \
+    -- lrp-set-options p1 dynamic-routing-redistribute=discard \
+    -- --route-table=red lr-route-add r 203.0.113.0/24 discard
+check_row_count Advertised_Route 0
+
+check ovn-nbctl --wait=sb set Logical_Router r \
+    options:dynamic-routing-redistribute=discard
+check_row_count Advertised_Route 1
+ar=$(fetch_column Advertised_Route _uuid ip_prefix=203.0.113.0/24)
+AT_CHECK([ovn-sbctl get Advertised_Route "$ar" logical_port vrfs], [0], [dnl
+@<:@@:>@
+@<:@@:>@
+])
+
+# Discard routes use only export_tables, even with no export ports.
+check ovn-nbctl --wait=sb lr-vrf-add r 101 export-table=red \
+    -- lr-vrf-add r 102 export-table=main
+a=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=101)
+b=$(fetch_column nb:Dynamic_Routing_VRF _uuid table_id=102)
+check_column "$a" Advertised_Route vrfs _uuid="$ar"
+check ovn-nbctl --wait=sb lr-route-add r 203.0.113.0/24 discard
+check_row_count Advertised_Route 1
+check_column "$a $b" Advertised_Route vrfs _uuid="$ar"
+check ovn-nbctl --wait=sb --route-table=red lr-route-del r 203.0.113.0/24
+check_column "$b" Advertised_Route vrfs _uuid="$ar"
+check ovn-nbctl --wait=sb set Logical_Router r \
+    options:dynamic-routing-redistribute=static
+check_row_count Advertised_Route 0
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
 AT_SETUP([Select VRFs for shared route advertisements])
 AT_KEYWORDS([dynamic-routing multi-vrf])
 ovn_start
