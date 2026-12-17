@@ -100,7 +100,7 @@ neigh_parse_device_name(struct sset *device_names, struct local_datapath *ld,
 }
 
 static uint16_t
-get_evpn_vxlan_link_port(const struct sbrec_chassis *chassis)
+get_ovs_vxlan_port(const struct sbrec_chassis *chassis)
 {
     const char *ports = smap_get(&chassis->other_config,
                                  "ovn-evpn-vxlan-ports");
@@ -122,26 +122,55 @@ get_evpn_vxlan_link_port(const struct sbrec_chassis *chassis)
 }
 
 static bool
+resolve_evpn_lrp_mac(const struct neighbor_ctx_in *n_ctx_in,
+                     const struct local_datapath *ld, const char *lrp_name,
+                     struct eth_addr *mac)
+{
+    if (eth_addr_from_string(lrp_name, mac)) {
+        return true;
+    }
+
+    const struct sbrec_port_binding *pb =
+        lport_lookup_by_name(n_ctx_in->sbrec_pb_by_name, lrp_name);
+    if (!pb) {
+        VLOG_WARN_RL(&rl, "dynamic-routing-maintain-evpn-lrp: port \"%s\" "
+                          "not found", lrp_name);
+        return false;
+    }
+
+    const struct sbrec_port_binding *peer =
+        lport_get_peer(pb, n_ctx_in->sbrec_pb_by_name);
+    if (!peer) {
+        VLOG_WARN_RL(&rl, "dynamic-routing-maintain-evpn-lrp: port \"%s\" "
+                     "is not a router port", lrp_name);
+        return false;
+    }
+    if (peer->datapath != ld->datapath) {
+        VLOG_WARN_RL(&rl, "dynamic-routing-maintain-evpn-lrp: router port "
+                     "\"%s\" is not attached to datapath "UUID_FMT,
+                     lrp_name, UUID_ARGS(&ld->datapath->header_.uuid));
+        return false;
+    }
+
+    if (!extract_sbrec_binding_first_mac(pb, mac)) {
+        VLOG_WARN_RL(&rl, "Unable to parse mac address on router "
+                     "port %s for configuring EVPN devices", lrp_name);
+        return false;
+    }
+    return true;
+}
+
+static bool
 create_maintain_evpn_entry(const struct neighbor_ctx_in *n_ctx_in,
                            const struct local_datapath *ld, uint32_t vni,
-                           uint16_t vxlan_link_port,
+                           uint16_t ovs_vxlan_port,
                            enum neigh_redistribute_mode redistribute_mode,
                            enum neighbor_mainatain_mode mainatain_mode,
                            struct neighbor_ovn_maintain_entry *entry)
 {
-    if (!vxlan_link_port) {
+    if (!ovs_vxlan_port) {
         VLOG_WARN_RL(&rl, "Cannot maintain EVPN interfaces for VNI %"PRIu32
                      ": no valid UDP port in 'ovn-evpn-vxlan-ports'", vni);
-        return false;
-    }
-
-    uint16_t vxlan_port = n_ctx_in->evpn_fake_vxlan_port_mvd;
-    if (!vxlan_port) {
-        return false;
-    }
-    if (vxlan_port == vxlan_link_port) {
-        VLOG_WARN_RL(&rl, "EVPN VNI %"PRIu32" uses the OVS VXLAN port %u "
-                     "for its managed VXLAN device", vni, vxlan_port);
         return false;
     }
 
@@ -149,9 +178,20 @@ create_maintain_evpn_entry(const struct neighbor_ctx_in *n_ctx_in,
         .redistribute_mode = redistribute_mode,
         .mainatain_mode = mainatain_mode,
         .vni = vni,
-        .fake_vxlan_port = vxlan_port,
-        .vxlan_link_port = vxlan_link_port,
     };
+
+    if (mainatain_mode == NEIGH_MAINTAIN_MVD) {
+        entry->fake_vxlan_port = n_ctx_in->evpn_fake_vxlan_port_mvd;
+        entry->ovs_vxlan_port = ovs_vxlan_port;
+        if (!entry->fake_vxlan_port) {
+            return false;
+        }
+        if (entry->fake_vxlan_port == ovs_vxlan_port) {
+            VLOG_WARN_RL(&rl, "MVD cannot use the OVS VXLAN port %u",
+                         ovs_vxlan_port);
+            return false;
+        }
+    }
 
     snprintf(entry->vxlan_if_name, sizeof entry->vxlan_if_name,
              "ovnvx%"PRIu32, vni);
@@ -177,46 +217,26 @@ create_maintain_evpn_entry(const struct neighbor_ctx_in *n_ctx_in,
 
     const char *lrp_name = smap_get(&ld->datapath->external_ids,
                                     "dynamic-routing-maintain-evpn-lrp");
+    /* Both modes use this option to identify an L3 VNI. */
     if (lrp_name) {
-        /* This option identifies the VNI as an L3 VNI. */
-        struct eth_addr mac;
-        if (eth_addr_from_string(lrp_name, &mac)) {
-            entry->br_config.has_addr = true;
-            entry->br_config.lladdr = mac;
-            return true;
-        }
-
-        const struct sbrec_port_binding *pb =
-            lport_lookup_by_name(n_ctx_in->sbrec_pb_by_name, lrp_name);
-        if (!pb) {
-            VLOG_WARN_RL(&rl, "dynamic-routing-maintain-evpn-lrp: port \"%s\" "
-                              "not found", lrp_name);
+        if (!resolve_evpn_lrp_mac(n_ctx_in, ld, lrp_name,
+                                  &entry->br_config.lladdr)) {
             return false;
         }
-
-        const struct sbrec_port_binding *peer =
-            lport_get_peer(pb, n_ctx_in->sbrec_pb_by_name);
-        if (!peer) {
-            VLOG_WARN_RL(&rl, "dynamic-routing-maintain-evpn-lrp: port \"%s\" "
-                         "is not a router port", lrp_name);
-            return false;
-        }
-        if (peer->datapath != ld->datapath) {
-            VLOG_WARN_RL(&rl, "dynamic-routing-maintain-evpn-lrp: router port "
-                         "\"%s\" is not attached to datapath "UUID_FMT,
-                         lrp_name, UUID_ARGS(&ld->datapath->header_.uuid));
-            return false;
-        }
-
-        entry->br_config.has_addr =
-            extract_sbrec_binding_first_mac(pb, &entry->br_config.lladdr);
-        if (!entry->br_config.has_addr) {
-            VLOG_WARN_RL(&rl, "Unable to parse mac address on router "
-                         "port %s for configuring EVPN devices", lrp_name);
-            return false;
-        }
+        entry->br_config.has_addr = true;
     }
 
+    if (mainatain_mode == NEIGH_MAINTAIN_SVD) {
+        if (!vni) {
+            VLOG_WARN_RL(&rl, "Invalid SVD VNI %"PRIu32, vni);
+            return false;
+        }
+        ovs_strlcpy(entry->vxlan_if_name, EVPN_SVD_VXLAN,
+                    sizeof entry->vxlan_if_name);
+        snprintf(entry->br_if_name, sizeof entry->br_if_name,
+                 "ovnvlan%"PRIu32, vni);
+        entry->create_vrf = lrp_name != NULL;
+    }
     return true;
 }
 
@@ -232,17 +252,49 @@ parse_neigh_maintain_mode(const struct smap *external_ids)
         return NEIGH_MAINTAIN_MVD;
     }
 
+    if (!strcmp(val, "svd")) {
+        return NEIGH_MAINTAIN_SVD;
+    }
+
     VLOG_WARN_RL(&rl, "dynamic-routing-maintain-evpn: unknown value \"%s\", "
-                 "expected \"mvd\"", val);
+                 "expected \"mvd\" or \"svd\"", val);
 
     return NEIGH_MAINTAIN_NONE;
+}
+
+static void
+svd_config_init(struct svd_config *config, const struct neighbor_ctx_in *ctx,
+                uint16_t ovs_vxlan_port)
+{
+    if (!ctx->evpn_fake_vxlan_port_svd) {
+        return;
+    }
+    if (ctx->evpn_fake_vxlan_port_svd == ovs_vxlan_port) {
+        VLOG_WARN_RL(&rl, "SVD cannot use the OVS VXLAN port %u",
+                     ovs_vxlan_port);
+        return;
+    }
+    struct eth_addr mac;
+    if (!ctx->evpn_local_mac ||
+        !eth_addr_from_string(ctx->evpn_local_mac, &mac) ||
+        eth_addr_is_zero(mac) || eth_addr_is_multicast(mac)) {
+        VLOG_WARN_RL(&rl, "SVD requires a valid unicast ovn-evpn-local-mac");
+        return;
+    }
+    *config = (struct svd_config) {
+        .rmac = mac,
+        .fake_vxlan_port = ctx->evpn_fake_vxlan_port_svd,
+        .ovs_vxlan_port = ovs_vxlan_port,
+    };
 }
 
 void
 neighbor_run(struct neighbor_ctx_in *n_ctx_in,
              struct neighbor_ctx_out *n_ctx_out)
 {
-    uint16_t vxlan_link_port = get_evpn_vxlan_link_port(n_ctx_in->chassis);
+    uint16_t ovs_vxlan_port = get_ovs_vxlan_port(n_ctx_in->chassis);
+    *n_ctx_out->svd_config = (struct svd_config) { 0 };
+    bool svd_checked = false;
     struct local_datapath *ld;
     HMAP_FOR_EACH (ld, hmap_node, n_ctx_in->local_datapaths) {
         if (!ld->is_switch) {
@@ -268,14 +320,23 @@ neighbor_run(struct neighbor_ctx_in *n_ctx_in,
 
         struct neighbor_ovn_maintain_entry maintain_entry;
         if (mainatain_mode != NEIGH_MAINTAIN_NONE) {
-            if (create_maintain_evpn_entry(n_ctx_in, ld, (uint32_t) vni,
-                                           vxlan_link_port,
-                                           redistribute_mode, mainatain_mode,
-                                           &maintain_entry)) {
-                vector_push(n_ctx_out->maintain_evpn, &maintain_entry);
-            } else {
+            if (!create_maintain_evpn_entry(n_ctx_in, ld, (uint32_t) vni,
+                                            ovs_vxlan_port,
+                                            redistribute_mode, mainatain_mode,
+                                            &maintain_entry)) {
                 continue;
             }
+            if (mainatain_mode == NEIGH_MAINTAIN_SVD) {
+                if (!svd_checked) {
+                    svd_config_init(n_ctx_out->svd_config, n_ctx_in,
+                                    ovs_vxlan_port);
+                    svd_checked = true;
+                }
+                if (!n_ctx_out->svd_config->ovs_vxlan_port) {
+                    continue;
+                }
+            }
+            vector_push(n_ctx_out->maintain_evpn, &maintain_entry);
         }
 
         struct sset device_names;

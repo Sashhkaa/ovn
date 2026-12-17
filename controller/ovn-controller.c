@@ -6773,6 +6773,7 @@ struct ed_type_neighbor {
     /* Contains struct neighbor_ovn_maintain_entry, one per VNI
      * whose EVPN interfaces are auto-created and maintained. */
     struct vector maintain_evpn;
+    struct svd_config svd_config;
 };
 
 static void *
@@ -6881,8 +6882,12 @@ en_neighbor_run(const struct engine_context *eng_ctx OVS_UNUSED,
         .sbrec_fdb_by_dp_key = sbrec_fdb_by_dp_key,
         .chassis = chassis,
         .evpn_local_ip_map = &evpn_ip_map,
+        .evpn_local_mac = get_chassis_external_id_value(
+            external_ids, chassis_id, "ovn-evpn-local-mac", ""),
         .evpn_fake_vxlan_port_mvd = get_evpn_fake_vxlan_port(
             external_ids, chassis_id, "ovn-evpn-fake-vxlan-port-mvd", 4790),
+        .evpn_fake_vxlan_port_svd = get_evpn_fake_vxlan_port(
+            external_ids, chassis_id, "ovn-evpn-fake-vxlan-port-svd", 4791),
     };
 
     struct neighbor_ctx_out n_ctx_out = {
@@ -6890,6 +6895,7 @@ en_neighbor_run(const struct engine_context *eng_ctx OVS_UNUSED,
         .advertised_pbs = &ne_data->advertised_pbs,
         .fdb_datapaths = &ne_data->fdb_datapaths,
         .maintain_evpn = &ne_data->maintain_evpn,
+        .svd_config = &ne_data->svd_config,
     };
 
     neighbor_cleanup(&ne_data->monitored_interfaces);
@@ -6933,6 +6939,12 @@ neighbor_runtime_data_handler(const struct engine_context *eng_ctx OVS_UNUSED,
 
     struct tracked_datapath *tdp;
     HMAP_FOR_EACH (tdp, node, &rt_data->tracked_dp_bindings) {
+        /* A removed switch is no longer in local_datapaths. */
+        if (tdp->tracked_type == TRACKED_RESOURCE_REMOVED &&
+            smap_get(&tdp->dp->external_ids,
+                     "dynamic-routing-maintain-evpn")) {
+            return EN_UNHANDLED;
+        }
         struct local_datapath *ld =
             get_local_datapath(&rt_data->local_datapaths, tdp->dp->tunnel_key);
         if (!ld || !ld->is_switch) {
@@ -7316,6 +7328,7 @@ en_neighbor_exchange_run(const struct engine_context *eng_ctx OVS_UNUSED,
     struct neighbor_exchange_ctx_in n_ctx_in = {
         .monitored_interfaces = &neighbor_data->monitored_interfaces,
         .maintain_evpn = &neighbor_data->maintain_evpn,
+        .svd_config = &neighbor_data->svd_config,
     };
     struct neighbor_exchange_ctx_out n_ctx_out = {
         .neighbor_table_watches = &nt_notify->watches,

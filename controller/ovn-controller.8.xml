@@ -543,12 +543,23 @@
       </dd>
 
       <dt><code>external_ids:ovn-evpn-fake-vxlan-port-mvd</code></dt>
+      <dt><code>external_ids:ovn-evpn-fake-vxlan-port-svd</code></dt>
       <dd>
-        UDP destination port for the VXLAN devices that ovn-controller
+        UDP destination ports for the VXLAN devices that ovn-controller
         creates to exchange EVPN state with the routing daemon.  All MVD
-        devices on the chassis use this port (default <code>4790</code>).
-        Choose a port from 1 to 65535 that differs from the OVS datapath
-        VXLAN ports.  Changing the port recreates the managed devices.
+        devices on the chassis use the MVD port (default <code>4790</code>).
+        The shared SVD device uses the SVD port (default <code>4791</code>).
+        Choose ports from 1 to 65535 that differ from the OVS datapath
+        VXLAN ports and from each other when both modes are in use.
+        Changing a port recreates the managed devices for that mode.
+      </dd>
+
+      <dt><code>external_ids:ovn-evpn-local-mac</code></dt>
+      <dd>
+        Unicast router MAC address for EVPN Single VXLAN Device (SVD)
+        mode.  The controller sets this address on the shared bridge and
+        every VLAN interface.  Configure the corresponding logical router
+        ports with the same MAC address.
       </dd>
 
       <dt><code>external_ids:ovn-evpn-local-ip</code></dt>

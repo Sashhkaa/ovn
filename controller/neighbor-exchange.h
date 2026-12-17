@@ -30,6 +30,7 @@ struct neighbor_exchange_ctx_in {
     /* Contains struct neighbor_ovn_maintain_entry for VNIs whose kernel
      * interfaces OVN must create/maintain.  May be NULL. */
     const struct vector *maintain_evpn;
+    const struct svd_config *svd_config;
 };
 
 struct neighbor_exchange_ctx_out {

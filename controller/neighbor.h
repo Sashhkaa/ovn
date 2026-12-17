@@ -51,10 +51,20 @@ struct neighbor_ctx_in {
     struct ovsdb_idl_index *sbrec_fdb_by_dp_key;
     const struct sbrec_chassis *chassis;
     struct evpn_local_ip_map *evpn_local_ip_map;
+    const char *evpn_local_mac;
     uint16_t evpn_fake_vxlan_port_mvd;
+    uint16_t evpn_fake_vxlan_port_svd;
+};
+
+/* Shared by all SVD VNIs on this chassis. */
+struct svd_config {
+    struct eth_addr rmac;
+    uint16_t fake_vxlan_port;
+    uint16_t ovs_vxlan_port;
 };
 
 struct neighbor_ctx_out {
+    struct svd_config *svd_config;
     /* Contains struct neighbor_interface_monitor pointers. */
     struct vector *monitored_interfaces;
     /* Contains set of port binding names that are currently advertised. */
@@ -77,7 +87,11 @@ enum neighbor_interface_type {
 enum neighbor_mainatain_mode {
     NEIGH_MAINTAIN_NONE,
     NEIGH_MAINTAIN_MVD,
+    NEIGH_MAINTAIN_SVD,
 };
+
+#define EVPN_SVD_BRIDGE "ovnbr-svd"
+#define EVPN_SVD_VXLAN "ovnvx-svd"
 
 /* IP/MAC to configure on the bridge interface so BGP can use it as next-hop.
  * Filled from the LRP named by dynamic-routing-evpn-lrp. */
@@ -91,13 +105,15 @@ struct neighbor_ovn_maintain_entry {
     enum neighbor_mainatain_mode mainatain_mode;
     char vxlan_if_name[IFNAMSIZ + 1];
     char vrf_if_name[IFNAMSIZ + 1];
+    /* Interface monitored for IP neighbors (bridge or SVI). */
     char br_if_name[IFNAMSIZ + 1];
+    bool create_vrf;
     char lo_if_name[IFNAMSIZ + 1];
     struct neighbor_bridge_iface_config br_config;
     struct in6_addr local_ip;
     uint32_t vni;
     uint16_t fake_vxlan_port;
-    uint16_t vxlan_link_port;
+    uint16_t ovs_vxlan_port;
 };
 
 struct neighbor_interface_monitor {

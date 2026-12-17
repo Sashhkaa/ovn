@@ -1014,7 +1014,7 @@
       </column>
 
      <column name="other_config" key="dynamic-routing-maintain-evpn"
-                   type='{"type": "string", "enum": ["set", ["mvd"]]}'>
+                   type='{"type": "string", "enum": ["set", ["mvd", "svd"]]}'>
         <p>
           Enables automatic management of the EVPN interface stack by
           <code>ovn-controller</code> for the VNI specified by
@@ -1026,28 +1026,38 @@
         </p>
 
         <p>
-        The only supported value is <code>mvd</code> (VXLAN device per VNI).
-        To override the UDP destination port, set
-        <code>external_ids:ovn-evpn-fake-vxlan-port-mvd</code> in
-        <code>Open_vSwitch</code> on the chassis.
+          In <code>mvd</code> mode, each VNI has its own bridge
+          <code>ovnbr&lt;vni&gt;</code> and VXLAN device
+          <code>ovnvx&lt;vni&gt;</code>.  If redistribution includes
+          <code>ip</code> and <code>dynamic-routing-maintain-evpn-lrp</code>
+          is set, the controller attaches the bridge to
+          <code>ovnvrf&lt;vni&gt;</code>.
         </p>
 
         <p>
-          In this mode, <code>ovn-controller</code> creates EVPN interfaces,
-          each suffixed with the VNI: <code>ovnbr&lt;vni&gt;</code>,
-          <code>ovnvxlan&lt;vni&gt;</code>, and <code>ovnlo&lt;vni&gt;</code>
-          (for example, <code>ovnvxlan100</code>).
+          In <code>svd</code> mode, all local VNIs share the VLAN-aware
+          bridge <code>ovnbr-svd</code> and VXLAN device
+          <code>ovnvx-svd</code>.  Configure the same local VTEP IP for
+          all such switches on a chassis.  Set
+          <code>external_ids:ovn-evpn-local-mac</code> in Open_vSwitch
+          to the router MAC shared by the bridge and VLAN interfaces.
+          Changing the shared settings recreates the SVD devices.
         </p>
 
         <p>
-          If <ref column="other_config" key="dynamic-routing-redistribute"
-          table="Logical_switch"/> includes <code>ip</code> and
-          <ref column="other_config" key="dynamic-routing-maintain-evpn-lrp"
-          table="Logical_switch"/> is configured,
-          <code>ovn-controller</code> also creates a VRF named
-          <code>ovnvrf&lt;vni&gt;</code> and enslaves the bridge interface
-          to it. This allows the logical router IP addresses to be advertised
-          through EVPN.
+          To override the UDP destination ports of the managed VXLAN
+          devices, set <code>external_ids:ovn-evpn-fake-vxlan-port-mvd</code>
+          or <code>external_ids:ovn-evpn-fake-vxlan-port-svd</code> in
+          <code>Open_vSwitch</code> on the chassis.
+        </p>
+
+        <p>
+          The controller allocates a local VLAN ID for each SVD VNI and
+          creates a VLAN interface <code>ovnvlan&lt;vni&gt;</code>.
+          Setting <code>dynamic-routing-maintain-evpn-lrp</code> attaches
+          it to <code>ovnvrf&lt;vni&gt;</code> regardless of redistribution.
+          In either mode, <code>fdb</code> redistribution also creates
+          a dummy interface <code>ovnlo&lt;vni&gt;</code>.
         </p>
 
         <p>
@@ -1068,7 +1078,7 @@
 
       <column name="other_config" key="dynamic-routing-maintain-evpn-lrp">
         <p>
-          Specifies the
+          In <code>mvd</code> mode, specifies the
           <ref table="Logical_Router_Port"/> whose MAC address is assigned
           to the auto-created bridge interface managed by
           <ref column="other_config" key="dynamic-routing-maintain-evpn"
@@ -1086,11 +1096,10 @@
         </p>
 
         <p>
-          This option is required only when
-          <ref column="other_config" key="dynamic-routing-maintain-evpn"
-          table="Logical_switch"/> is enabled and
-          <ref column="other_config" key="dynamic-routing-redistribute"
-          table="Logical_switch"/> includes <code>ip</code>.
+          In <code>svd</code> mode, specify a logical router port attached
+          to this switch or an explicit MAC address to request a VRF.
+          The VLAN interface always uses the MAC from the chassis option
+          <code>ovn-evpn-local-mac</code>.
         </p>
       </column>
 
