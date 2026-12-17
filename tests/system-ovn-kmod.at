@@ -1674,3 +1674,124 @@ OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
 /connection dropped.*/d"])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([dynamic-routing - EVPN maintain-evpn svd])
+AT_KEYWORDS([dynamic-routing evpn maintain-evpn svd])
+
+VRF_RESERVE([10000])
+ovn_start
+OVS_TRAFFIC_VSWITCHD_START()
+ADD_BR([br-int])
+
+rmac=02:00:00:00:00:01
+check ovs-vsctl set Open_vSwitch . \
+    external-ids:system-id=hv1 \
+    external-ids:ovn-remote=unix:$ovs_base/ovn-sb/ovn-sb.sock \
+    external-ids:ovn-encap-type=geneve \
+    external-ids:ovn-encap-ip=169.0.0.1 \
+    external-ids:ovn-evpn-local-ip=169.0.0.1 \
+    external-ids:ovn-evpn-local-mac=$rmac \
+    external-ids:ovn-evpn-vxlan-ports=4792
+start_daemon ovn-controller
+OVS_WAIT_UNTIL([ip link show vxlan_sys_4792 >/dev/null 2>&1])
+
+for i in 1 2; do
+    check ovs-vsctl add-port br-int p$i -- set Interface p$i \
+        external_ids:iface-id=ls-p$i type=internal
+    check ovn-nbctl ls-add ls$i -- lsp-add ls$i ls-p$i \
+        -- lsp-set-addresses ls-p$i "00:00:00:00:00:0$i 20.20.20.$i"
+done
+
+AS_BOX([Create a VRF and an SVI without IP or FDB redistribution])
+check ovn-nbctl lr-add lr -- lrp-add lr lrp $rmac 10.0.0.1/24 \
+    -- lsp-add ls1 peer -- lsp-set-type peer router \
+    -- lsp-set-addresses peer router -- lsp-set-options peer router-port=lrp \
+    -- set Logical_Switch ls1 other_config:dynamic-routing-vni=10000 \
+    other_config:dynamic-routing-maintain-evpn=svd \
+    other_config:dynamic-routing-maintain-evpn-lrp=lrp
+OVS_WAIT_UNTIL([ip link show ovnvlan10000 | grep -q 'master ovnvrf10000'])
+AT_CHECK([ip link show ovnlo10000], [1], [ignore], [ignore])
+AT_CHECK([ip -d link show ovnbr-svd | grep -q 'vlan_filtering 1'])
+AT_CHECK([ip -d link show ovnbr-svd | grep -q 'vlan_default_pvid 0'])
+AT_CHECK([ip -d link show ovnvx-svd | grep -q 'external'])
+AT_CHECK([bridge -d link show dev ovnvx-svd | grep -q 'vlan_tunnel on'])
+br_index=$(cat /sys/class/net/ovnbr-svd/ifindex)
+vx_index=$(cat /sys/class/net/ovnvx-svd/ifindex)
+
+AS_BOX([Share the bridge and VXLAN device with an L2 VNI])
+check ovn-nbctl set Logical_Switch ls2 other_config:dynamic-routing-vni=20000 \
+    other_config:dynamic-routing-maintain-evpn=svd \
+    other_config:dynamic-routing-redistribute=fdb
+OVS_WAIT_UNTIL([bridge vlan show dev ovnlo20000 | grep -q 'PVID Egress'])
+AT_CHECK([ip link show ovnvrf20000], [1], [ignore], [ignore])
+AT_CHECK([ip link show ovnlo20000 | grep -q 'master ovnbr-svd'])
+for dev in ovnbr-svd ovnvlan10000 ovnvlan20000; do
+    AT_CHECK([test "$(cat /sys/class/net/$dev/address)" = "$rmac"])
+done
+vid1=$(ip -d link show ovnvlan10000 | grep -oP ' id \K[[0-9]]+')
+vid2=$(ip -d link show ovnvlan20000 | grep -oP ' id \K[[0-9]]+')
+AT_CHECK([test "$vid1" != "$vid2"])
+AT_CHECK([bridge vlan tunnelshow dev ovnvx-svd | grep -Eq "$vid1 +10000"])
+AT_CHECK([bridge vlan tunnelshow dev ovnvx-svd | grep -Eq "$vid2 +20000"])
+
+AS_BOX([Learn only the remote VTEP matching each source VNI])
+check bridge fdb append 00:00:00:00:00:00 dev ovnvx-svd self \
+    dst 169.0.0.10 src_vni 10000 vni 10000 static permanent
+check bridge fdb append 00:00:00:00:00:00 dev ovnvx-svd self \
+    dst 169.0.0.20 src_vni 20000 vni 20000 static permanent
+OVS_WAIT_FOR_OUTPUT([ovn-appctl evpn/remote-vtep-list | sort], [0], [dnl
+IP: 169.0.0.10, port: 4789, vni: 10000
+IP: 169.0.0.20, port: 4789, vni: 20000
+])
+
+AS_BOX([Remove one VNI without recreating shared interfaces])
+check ovn-nbctl remove Logical_Switch ls1 other_config dynamic-routing-vni
+OVS_WAIT_UNTIL([test ! -e /sys/class/net/ovnvrf10000])
+OVS_WAIT_UNTIL([! bridge vlan tunnelshow dev ovnvx-svd | grep -q 10000])
+AT_CHECK([test ! -e /sys/class/net/ovnvlan10000])
+AT_CHECK([test "$(cat /sys/class/net/ovnbr-svd/ifindex)" = "$br_index"])
+AT_CHECK([test "$(cat /sys/class/net/ovnvx-svd/ifindex)" = "$vx_index"])
+AT_CHECK([bridge vlan tunnelshow dev ovnvx-svd | grep -Eq "$vid2 +20000"])
+
+OVS_WAIT_FOR_OUTPUT([ovn-appctl evpn/remote-vtep-list], [0], [dnl
+IP: 169.0.0.20, port: 4789, vni: 20000
+])
+
+AS_BOX([Change FDB redistribution and chassis-wide settings])
+check ovn-nbctl remove Logical_Switch ls2 other_config \
+    dynamic-routing-redistribute
+OVS_WAIT_UNTIL([test ! -e /sys/class/net/ovnlo20000])
+check ovs-vsctl set Open_vSwitch . \
+    external-ids:ovn-evpn-local-mac=02:00:00:00:00:02
+OVS_WAIT_UNTIL([ip link show ovnvlan20000 | grep -q 02:00:00:00:00:02])
+AT_CHECK([test "$(cat /sys/class/net/ovnvx-svd/ifindex)" != "$vx_index"])
+check ovs-vsctl set Open_vSwitch . external-ids:ovn-evpn-local-ip=169.0.0.2
+OVS_WAIT_UNTIL([ip -d link show ovnvx-svd | grep -q 'local 169.0.0.2'])
+OVS_WAIT_UNTIL([ip link show ovnvlan20000 | grep -q 02:00:00:00:00:02])
+
+AS_BOX([Repair a deleted SVI and switch between modes])
+check ip link del ovnvlan20000
+OVS_WAIT_UNTIL([ip link show ovnvlan20000 | grep -q 02:00:00:00:00:02])
+check ovn-nbctl set Logical_Switch ls2 \
+    other_config:dynamic-routing-maintain-evpn=mvd
+OVS_WAIT_UNTIL([test -e /sys/class/net/ovnvx20000])
+OVS_WAIT_UNTIL([test ! -e /sys/class/net/ovnbr-svd])
+check ovn-nbctl set Logical_Switch ls2 \
+    other_config:dynamic-routing-maintain-evpn=svd
+OVS_WAIT_UNTIL([test -e /sys/class/net/ovnvlan20000])
+AT_CHECK([test ! -e /sys/class/net/ovnvx20000])
+
+AS_BOX([Remove the last SVD VNI])
+check ovn-nbctl remove Logical_Switch ls2 other_config dynamic-routing-vni
+OVS_WAIT_UNTIL([test ! -e /sys/class/net/ovnbr-svd])
+AT_CHECK([test ! -e /sys/class/net/ovnvx-svd])
+AT_CHECK([test ! -e /sys/class/net/ovnvlan20000])
+
+OVN_CLEANUP_CONTROLLER([hv1])
+OVN_CLEANUP_NORTHD
+as
+OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+/connection dropped.*/d"])
+AT_CLEANUP
+])

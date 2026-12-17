@@ -32,6 +32,7 @@ struct ne_nl_received_neigh {
     struct eth_addr lladdr; /* Interface index where the neigh is learnt on. */
     struct in6_addr addr;   /* In case of 'dst' entries non-zero;
                              * all zero otherwise. */
+    uint32_t src_vni;       /* Local VNI of a shared VXLAN FDB entry. */
     uint16_t vlan;          /* Parsed from NDA_VLAN. */
     uint16_t port;          /* UDP port, e.g., for VXLAN,
                              * parsed from NDA_PORT. */

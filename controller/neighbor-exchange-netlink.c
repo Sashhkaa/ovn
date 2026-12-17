@@ -317,6 +317,7 @@ ne_table_parse__(struct ofpbuf *buf, size_t ofs, const struct nlmsghdr *nlmsg,
                       .max_len = sizeof(struct in6_addr)},
         [NDA_LLADDR] = { .type = NL_A_LL_ADDR, .optional = true },
         [NDA_PORT] = { .type = NL_A_U16, .optional = true },
+        [NDA_SRC_VNI] = { .type = NL_A_U32, .optional = true },
         [NDA_VLAN] = { .type = NL_A_U16, .optional = true },
         [NDA_NH_ID] = { .type = NL_A_U32, .optional = true },
     };
@@ -380,6 +381,9 @@ ne_table_parse__(struct ofpbuf *buf, size_t ofs, const struct nlmsghdr *nlmsg,
             change->nd.port = ntohs(nl_attr_get_be16(attrs[NDA_PORT]));
         }
 
+        if (attrs[NDA_SRC_VNI]) {
+            change->nd.src_vni = nl_attr_get_u32(attrs[NDA_SRC_VNI]);
+        }
         if (attrs[NDA_VLAN]) {
             change->nd.vlan = nl_attr_get_u16(attrs[NDA_VLAN]);
         }

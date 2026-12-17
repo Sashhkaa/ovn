@@ -178,6 +178,29 @@ create_maintain_evpn_entry(const struct neighbor_ctx_in *n_ctx_in,
 
     const char *lrp_name = smap_get(&ld->datapath->external_ids,
                                     "dynamic-routing-maintain-evpn-lrp");
+    if (mainatain_mode == NEIGH_MAINTAIN_SVD) {
+        struct eth_addr mac;
+        if (!n_ctx_in->evpn_local_mac ||
+            !eth_addr_from_string(n_ctx_in->evpn_local_mac, &mac) ||
+            eth_addr_is_zero(mac) || eth_addr_is_multicast(mac)) {
+            VLOG_WARN_RL(&rl, "SVD requires a valid unicast "
+                         "ovn-evpn-local-mac");
+            return false;
+        }
+        if (!vni || vxlan_port == vxlan_link_port) {
+            VLOG_WARN_RL(&rl, "Invalid SVD VNI %"PRIu32" or VXLAN port %lld",
+                         vni, vxlan_port);
+            return false;
+        }
+        ovs_strlcpy(entry->vxlan_if_name, EVPN_SVD_VXLAN,
+                    sizeof entry->vxlan_if_name);
+        snprintf(entry->br_if_name, sizeof entry->br_if_name,
+                 "ovnvlan%"PRIu32, vni);
+        entry->br_config.has_addr = true;
+        entry->br_config.lladdr = mac;
+        entry->create_vrf = lrp_name && *lrp_name;
+        return true;
+    }
     if (nrm_mode_IP_is_set(redistribute_mode) && lrp_name) {
         /* The option may either name a logical router port or directly
          * specify the MAC address to be used on the bridge interface. The
@@ -236,8 +259,12 @@ parse_neigh_maintain_mode(const struct smap *external_ids)
         return NEIGH_MAINTAIN_MVD;
     }
 
+    if (!strcmp(val, "svd")) {
+        return NEIGH_MAINTAIN_SVD;
+    }
+
     VLOG_WARN_RL(&rl, "dynamic-routing-maintain-evpn: unknown value \"%s\", "
-                 "expected \"mvd\"", val);
+                 "expected \"mvd\" or \"svd\"", val);
 
     return NEIGH_MAINTAIN_NONE;
 }
@@ -294,6 +321,7 @@ neighbor_run(struct neighbor_ctx_in *n_ctx_in,
             struct neighbor_interface_monitor *nim =
                 neighbor_interface_monitor_alloc(NEIGH_AF_BRIDGE,
                                                  NEIGH_IFACE_VXLAN, vni, name);
+            nim->svd = mainatain_mode == NEIGH_MAINTAIN_SVD;
             vector_push(n_ctx_out->monitored_interfaces, &nim);
         }
         sset_destroy(&device_names);
@@ -301,7 +329,9 @@ neighbor_run(struct neighbor_ctx_in *n_ctx_in,
         struct neighbor_interface_monitor *lo = NULL;
         if (mainatain_mode != NEIGH_MAINTAIN_NONE) {
             sset_init(&device_names);
-            sset_add(&device_names, maintain_entry.lo_if_name);
+            if (nrm_mode_FDB_is_set(redistribute_mode)) {
+                sset_add(&device_names, maintain_entry.lo_if_name);
+            }
         } else {
             neigh_parse_device_name(&device_names, ld, NEIGH_IFACE_LOOPBACK);
             if (sset_count(&device_names) > 1) {
