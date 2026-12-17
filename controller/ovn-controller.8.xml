@@ -542,6 +542,14 @@
         least one valid port to be configured.
       </dd>
 
+      <dt><code>external_ids:ovn-evpn-local-mac</code></dt>
+      <dd>
+        Unicast router MAC address for EVPN Single VXLAN Device (SVD)
+        mode.  The controller sets this address on the shared bridge and
+        every VLAN interface.  Configure the corresponding logical router
+        ports with the same MAC address.
+      </dd>
+
       <dt><code>external_ids:ovn-evpn-local-ip</code></dt>
       <dd>
         IP address list used as a source addresses for the EVPN traffic

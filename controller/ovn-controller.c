@@ -6859,6 +6859,9 @@ en_neighbor_run(const struct engine_context *eng_ctx OVS_UNUSED,
         .sbrec_fdb_by_dp_key = sbrec_fdb_by_dp_key,
         .chassis = chassis,
         .evpn_local_ip_map = &evpn_ip_map,
+        .evpn_local_mac = get_chassis_external_id_value(
+            &ovsrec_open_vswitch_table_first(ovs_table)->external_ids,
+            chassis_id, "ovn-evpn-local-mac", ""),
     };
 
     struct neighbor_ctx_out n_ctx_out = {
@@ -6909,6 +6912,12 @@ neighbor_runtime_data_handler(const struct engine_context *eng_ctx OVS_UNUSED,
 
     struct tracked_datapath *tdp;
     HMAP_FOR_EACH (tdp, node, &rt_data->tracked_dp_bindings) {
+        /* A removed switch is no longer in local_datapaths. */
+        if (tdp->tracked_type == TRACKED_RESOURCE_REMOVED &&
+            smap_get(&tdp->dp->external_ids,
+                     "dynamic-routing-maintain-evpn")) {
+            return EN_UNHANDLED;
+        }
         struct local_datapath *ld =
             get_local_datapath(&rt_data->local_datapaths, tdp->dp->tunnel_key);
         if (!ld || !ld->is_switch) {

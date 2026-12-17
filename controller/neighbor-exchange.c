@@ -19,6 +19,7 @@
 #include <linux/neighbour.h>
 #include <net/if.h>
 
+#include "bitmap.h"
 #include "host-if-monitor.h"
 #include "lib/sset.h"
 #include "neighbor.h"
@@ -117,7 +118,7 @@ neighbor_exchange_snapshots_clear(struct hmap *snapshots)
  * devices for this VNI and is therefore responsible for tearing them down".
  * An entry is inserted before the first netlink call is issued, so that a
  * stack that was only partially created is still cleaned up later. */
-struct maintained_evpn_entry {
+struct maintained_evpn_entry_mvd {
     struct hmap_node node;
     /* The configuration the devices were last (re)created with, i.e. what
      * the kernel is expected to hold.  It is updated as soon as the
@@ -134,10 +135,10 @@ struct maintained_evpn_entry {
 static struct hmap maintained_evpn_entries =
     HMAP_INITIALIZER(&maintained_evpn_entries);
 
-static struct maintained_evpn_entry *
+static struct maintained_evpn_entry_mvd *
 maintained_evpn_entry_find(const struct hmap *entries, uint32_t vni)
 {
-    struct maintained_evpn_entry *me;
+    struct maintained_evpn_entry_mvd *me;
     HMAP_FOR_EACH_WITH_HASH (me, node, hash_int(vni, 0), entries) {
         if (me->entry.vni == vni) {
             return me;
@@ -346,7 +347,7 @@ should_destroy_interfaces(const struct neighbor_ovn_maintain_entry *entry,
  * whether 'me->entry' describes devices we created in a previous run. */
 static void
 maintain_evpn_devices(const struct neighbor_ovn_maintain_entry *entry,
-                      struct maintained_evpn_entry *me, bool has_old)
+                      struct maintained_evpn_entry_mvd *me, bool has_old)
 {
     if (has_old && should_destroy_interfaces(entry, &me->entry)) {
         if (!evpn_delete_devices(&me->entry)) {
@@ -370,9 +371,267 @@ maintain_evpn_devices(const struct neighbor_ovn_maintain_entry *entry,
     me->synced = evpn_create_devices(&me->entry);
 }
 
-/* Return true if any device operation needs a retry. */
+struct maintained_evpn_entry_svd {
+    struct hmap_node node;
+    struct neighbor_ovn_maintain_entry entry;
+    uint16_t vid;
+    bool synced;
+    bool stale;
+};
+
+struct maintained_svd_data {
+    struct hmap entries;
+    unsigned long allocated_vids[BITMAP_N_LONGS(VLAN_VID_MASK)];
+    struct in6_addr local_ip;
+    struct eth_addr rmac;
+    uint16_t fake_vxlan_port;
+    uint16_t vxlan_link_port;
+    bool synced;
+};
+
+static struct maintained_svd_data svd = {
+    .entries = HMAP_INITIALIZER(&svd.entries),
+};
+
+static struct maintained_evpn_entry_svd *
+svd_find(uint32_t vni)
+{
+    struct maintained_evpn_entry_svd *me;
+    HMAP_FOR_EACH_WITH_HASH (me, node, hash_int(vni, 0), &svd.entries) {
+        if (me->entry.vni == vni) {
+            return me;
+        }
+    }
+    return NULL;
+}
+
+static int
+svd_delete_link(const char *name)
+{
+    int err = ne_nl_delete_iface(name);
+    host_if_monitor_invalidate(name);
+    return err == ENODEV ? 0 : err;
+}
+
+static int
+svd_ensure_infrastructure(const struct neighbor_ovn_maintain_entry *entry)
+{
+    if (svd.synced) {
+        return 0;
+    }
+
+    char parent[IFNAMSIZ];
+    snprintf(parent, sizeof parent, "vxlan_sys_%"PRIu16,
+             entry->vxlan_link_port);
+    int32_t index = ne_nl_ifindex_get(parent);
+    if (!index) {
+        return ENODEV;
+    }
+
+    /* Track even a partially created stack for cleanup. */
+    svd.local_ip = entry->local_ip;
+    svd.rmac = entry->br_config.lladdr;
+    svd.fake_vxlan_port = entry->fake_vxlan_port;
+    svd.vxlan_link_port = entry->vxlan_link_port;
+
+    const char *br = EVPN_SVD_BRIDGE;
+    const char *vx = EVPN_SVD_VXLAN;
+    int err = ne_nl_create_svd_bridge(br);
+    host_if_monitor_invalidate(br);
+    if (err && err != EEXIST) {
+        return err;
+    }
+    err = ne_nl_set_iface_mac_addr(br, &svd.rmac);
+    if (err) {
+        return err;
+    }
+
+    err = ne_nl_create_svd_vxlan(vx, &svd.local_ip, svd.fake_vxlan_port,
+                                 index);
+    host_if_monitor_invalidate(vx);
+    if (err && err != EEXIST) {
+        return err;
+    }
+    err = ne_nl_set_master(vx, br);
+    if (err) {
+        return err;
+    }
+    err = ne_nl_set_bridge_port_options(vx);
+    svd.synced = !err;
+    return err;
+}
+
+static int
+svd_delete_infrastructure(void)
+{
+    svd.synced = false;
+    int err = svd_delete_link(EVPN_SVD_VXLAN);
+    if (err) {
+        return err;
+    }
+    err = svd_delete_link(EVPN_SVD_BRIDGE);
+    if (err) {
+        return err;
+    }
+    svd.vxlan_link_port = 0;
+    return 0;
+}
+
+static int
+svd_create_devices(struct maintained_evpn_entry_svd *me)
+{
+    const struct neighbor_ovn_maintain_entry *e = &me->entry;
+    const char *br = EVPN_SVD_BRIDGE;
+    const char *vx = EVPN_SVD_VXLAN;
+    const char *svi = e->br_if_name;
+    uint16_t vid = me->vid;
+
+    int err = ne_nl_update_vlan(br, vid, NE_VLAN_BRIDGE_SELF, true);
+    if (err && err != EEXIST) {
+        return err;
+    }
+    err = ne_nl_update_vlan(vx, vid, NE_VLAN_VXLAN_PORT, true);
+    if (err && err != EEXIST) {
+        return err;
+    }
+    err = ne_nl_update_vlan_tunnel(vx, vid, e->vni, true);
+    if (err && err != EEXIST) {
+        return err;
+    }
+
+    err = ne_nl_create_vlan(svi, br, vid);
+    host_if_monitor_invalidate(svi);
+    if (err && err != EEXIST) {
+        return err;
+    }
+    err = ne_nl_set_iface_mac_addr(svi, &svd.rmac);
+    if (err) {
+        return err;
+    }
+    if (e->create_vrf) {
+        const char *vrf = e->vrf_if_name;
+        err = ne_nl_create_vrf(vrf, e->vni);
+        host_if_monitor_invalidate(vrf);
+        if (err && err != EEXIST) {
+            return err;
+        }
+        err = ne_nl_set_master(svi, vrf);
+        if (err) {
+            return err;
+        }
+    }
+
+    if (nrm_mode_FDB_is_set(e->redistribute_mode)) {
+        const char *lo = e->lo_if_name;
+        err = ne_nl_create_lo(lo);
+        host_if_monitor_invalidate(lo);
+        if (err && err != EEXIST) {
+            return err;
+        }
+        err = ne_nl_set_master(lo, br);
+        if (err) {
+            return err;
+        }
+        err = ne_nl_update_vlan(lo, vid, NE_VLAN_DUMMY_PORT, true);
+        if (err && err != EEXIST) {
+            return err;
+        }
+    }
+    return 0;
+}
+
+static int
+svd_delete_devices(struct maintained_evpn_entry_svd *me)
+{
+    const struct neighbor_ovn_maintain_entry *e = &me->entry;
+    const char *vx = EVPN_SVD_VXLAN;
+    uint16_t vid = me->vid;
+    int err;
+
+    me->synced = false;
+    if (nrm_mode_FDB_is_set(e->redistribute_mode)) {
+        err = svd_delete_link(e->lo_if_name);
+        if (err) {
+            return err;
+        }
+    }
+    err = svd_delete_link(e->br_if_name);
+    if (err) {
+        return err;
+    }
+    if (e->create_vrf) {
+        err = svd_delete_link(e->vrf_if_name);
+        if (err) {
+            return err;
+        }
+    }
+
+    err = ne_nl_update_vlan_tunnel(vx, vid, e->vni, false);
+    if (err && err != ENODEV) {
+        return err;
+    }
+    err = ne_nl_update_vlan(vx, vid, NE_VLAN_VXLAN_PORT, false);
+    if (err && err != ENODEV) {
+        return err;
+    }
+    err = ne_nl_update_vlan(EVPN_SVD_BRIDGE, vid, NE_VLAN_BRIDGE_SELF, false);
+    return err == ENODEV ? 0 : err;
+}
+
+/* Retain the VID until all per-VNI state has been removed. */
 static bool
-neighbor_exchange_maintain_evpn_run(const struct vector *maintain_evpn)
+svd_prune(bool all)
+{
+    bool ok = true;
+    struct maintained_evpn_entry_svd *me;
+    HMAP_FOR_EACH_SAFE (me, node, &svd.entries) {
+        if (!all && !me->stale) {
+            continue;
+        }
+        int err = svd_delete_devices(me);
+        if (err) {
+            VLOG_WARN_RL(&rl, "Failed to remove SVD VNI %"PRIu32": %s",
+                         me->entry.vni, ovs_strerror(err));
+            ok = false;
+        } else {
+            bitmap_set0(svd.allocated_vids, me->vid);
+            hmap_remove(&svd.entries, &me->node);
+            free(me);
+        }
+    }
+    return ok;
+}
+
+static bool
+svd_ensure_entry(const struct neighbor_ovn_maintain_entry *e)
+{
+    struct maintained_evpn_entry_svd *me = svd_find(e->vni);
+    if (!me) {
+        size_t vid = bitmap_scan(svd.allocated_vids, false, 1, VLAN_VID_MASK);
+        if (vid == VLAN_VID_MASK) {
+            VLOG_WARN_RL(&rl, "No free VLAN ID for VNI %"PRIu32, e->vni);
+            return true; /* Retry when the configuration changes. */
+        }
+        bitmap_set1(svd.allocated_vids, vid);
+        me = xzalloc(sizeof *me);
+        me->vid = vid;
+        me->entry = *e;
+        hmap_insert(&svd.entries, &me->node, hash_int(e->vni, 0));
+    }
+    if (!me->stale && !me->synced) {
+        int err = svd_create_devices(me);
+        if (err) {
+            VLOG_WARN_RL(&rl, "Failed to configure SVD VNI %"PRIu32": %s",
+                         e->vni, ovs_strerror(err));
+            return false;
+        }
+        me->synced = true;
+    }
+    return me->synced;
+}
+
+static bool
+maintain_mvd_run(const struct vector *maintain_evpn)
 {
     bool retry = false;
     struct hmap old_maintained_evpn_entries =
@@ -381,7 +640,11 @@ neighbor_exchange_maintain_evpn_run(const struct vector *maintain_evpn)
 
     struct neighbor_ovn_maintain_entry *entry;
     VECTOR_FOR_EACH_PTR (maintain_evpn, entry) {
-        struct maintained_evpn_entry *me =
+        if (entry->mainatain_mode != NEIGH_MAINTAIN_MVD ||
+            svd_find(entry->vni)) {
+            continue;
+        }
+        struct maintained_evpn_entry_mvd *me =
             maintained_evpn_entry_find(&old_maintained_evpn_entries,
                                         entry->vni);
         bool has_old = me != NULL;
@@ -401,7 +664,7 @@ neighbor_exchange_maintain_evpn_run(const struct vector *maintain_evpn)
         retry |= !me->synced;
     }
 
-    struct maintained_evpn_entry *stale_me;
+    struct maintained_evpn_entry_mvd *stale_me;
     HMAP_FOR_EACH_POP (stale_me, node, &old_maintained_evpn_entries) {
         if (evpn_delete_devices(&stale_me->entry)) {
             free(stale_me);
@@ -422,10 +685,111 @@ neighbor_exchange_maintain_evpn_run(const struct vector *maintain_evpn)
     return retry;
 }
 
+/* Both modes use the same VRF and dummy names.  Remove stale SVD entries
+ * before creating MVD devices, and finish MVD cleanup before adding SVIs. */
+static bool
+neighbor_exchange_maintain_evpn_run(const struct vector *maintain_evpn)
+{
+    struct maintained_evpn_entry_svd *me;
+    HMAP_FOR_EACH (me, node, &svd.entries) {
+        me->stale = true;
+    }
+    const struct neighbor_ovn_maintain_entry *first = NULL;
+    struct neighbor_ovn_maintain_entry *e;
+    VECTOR_FOR_EACH_PTR (maintain_evpn, e) {
+        if (e->mainatain_mode != NEIGH_MAINTAIN_SVD) {
+            continue;
+        }
+        if (!first || e->vni < first->vni) {
+            first = e;
+        }
+    }
+
+    /* The lowest local VNI determines the common settings if the CMS
+     * supplies conflicting per-switch options. */
+    bool reset = svd.vxlan_link_port &&
+        (!first || !ipv6_addr_equals(&svd.local_ip, &first->local_ip) ||
+         !eth_addr_equals(svd.rmac, first->br_config.lladdr) ||
+         svd.fake_vxlan_port != first->fake_vxlan_port ||
+         svd.vxlan_link_port != first->vxlan_link_port);
+    /* Reapply mappings if a shared device disappeared. */
+    if (svd.synced &&
+        (!host_if_monitor_get_link(EVPN_SVD_BRIDGE).if_index ||
+         !host_if_monitor_get_link(EVPN_SVD_VXLAN).if_index)) {
+        svd.synced = false;
+    }
+    if (!reset && first) {
+        VECTOR_FOR_EACH_PTR (maintain_evpn, e) {
+            if (e->mainatain_mode != NEIGH_MAINTAIN_SVD) {
+                continue;
+            }
+            me = svd_find(e->vni);
+            if (me && me->entry.create_vrf == e->create_vrf &&
+                nrm_mode_FDB_is_set(me->entry.redistribute_mode) ==
+                nrm_mode_FDB_is_set(e->redistribute_mode) &&
+                ipv6_addr_equals(&first->local_ip, &e->local_ip) &&
+                first->fake_vxlan_port == e->fake_vxlan_port) {
+                me->stale = false;
+                if (!svd.synced ||
+                    !host_if_monitor_get_link(e->br_if_name).if_index ||
+                    (e->create_vrf &&
+                     !host_if_monitor_get_link(e->vrf_if_name).if_index) ||
+                    (nrm_mode_FDB_is_set(e->redistribute_mode) &&
+                     !host_if_monitor_get_link(e->lo_if_name).if_index)) {
+                    me->synced = false;
+                }
+            }
+        }
+    }
+    bool retry = !svd_prune(reset);
+    bool ready = !reset;
+    if (reset && hmap_is_empty(&svd.entries)) {
+        int err = svd_delete_infrastructure();
+        if (err) {
+            VLOG_WARN_RL(&rl, "Failed to remove SVD infrastructure: %s",
+                         ovs_strerror(err));
+        }
+        ready = !err;
+    }
+    retry |= maintain_mvd_run(maintain_evpn);
+    if (!ready || !first) {
+        return retry || !ready;
+    }
+    int err = svd_ensure_infrastructure(first);
+    if (err) {
+        VLOG_WARN_RL(&rl, "Failed to configure SVD infrastructure: %s",
+                     ovs_strerror(err));
+        return true;
+    }
+
+    VECTOR_FOR_EACH_PTR (maintain_evpn, e) {
+        if (e->mainatain_mode != NEIGH_MAINTAIN_SVD ||
+            maintained_evpn_entry_find(&maintained_evpn_entries, e->vni)) {
+            continue;
+        }
+        if (!ipv6_addr_equals(&svd.local_ip, &e->local_ip) ||
+            svd.fake_vxlan_port != e->fake_vxlan_port) {
+            VLOG_WARN_RL(&rl, "SVD VNI %"PRIu32" must use the same local IP "
+                         "and VXLAN port as VNI %"PRIu32, e->vni, first->vni);
+            continue;
+        }
+        retry |= !svd_ensure_entry(e);
+    }
+    return retry;
+}
+
 void
 neighbor_exchange_maintain_evpn_cleanup_all(void)
 {
-    struct maintained_evpn_entry *me;
+    svd_prune(true);
+    if (svd.vxlan_link_port && hmap_is_empty(&svd.entries)) {
+        int err = svd_delete_infrastructure();
+        if (err) {
+            VLOG_WARN_RL(&rl, "Failed to remove SVD infrastructure: %s",
+                         ovs_strerror(err));
+        }
+    }
+    struct maintained_evpn_entry_mvd *me;
     HMAP_FOR_EACH (me, node, &maintained_evpn_entries) {
         evpn_delete_devices(&me->entry);
     }
@@ -434,11 +798,16 @@ neighbor_exchange_maintain_evpn_cleanup_all(void)
 void
 neighbor_exchange_maintain_evpn_destroy(void)
 {
-    struct maintained_evpn_entry *me;
+    struct maintained_evpn_entry_mvd *me;
     HMAP_FOR_EACH_POP (me, node, &maintained_evpn_entries) {
         free(me);
     }
     hmap_destroy(&maintained_evpn_entries);
+    struct maintained_evpn_entry_svd *se;
+    HMAP_FOR_EACH_POP (se, node, &svd.entries) {
+        free(se);
+    }
+    hmap_destroy(&svd.entries);
 }
 
 void
@@ -453,6 +822,15 @@ neighbor_exchange_run(const struct neighbor_exchange_ctx_in *n_ctx_in,
     struct sset if_names = SSET_INITIALIZER(&if_names);
     VECTOR_FOR_EACH (n_ctx_in->monitored_interfaces, nim) {
         sset_add(&if_names, nim->if_name);
+    }
+    if (svd.vxlan_link_port) {
+        sset_add(&if_names, EVPN_SVD_BRIDGE);
+        struct maintained_evpn_entry_svd *me;
+        HMAP_FOR_EACH (me, node, &svd.entries) {
+            if (me->entry.create_vrf) {
+                sset_add(&if_names, me->entry.vrf_if_name);
+            }
+        }
     }
     host_if_monitor_update_watches(&if_names);
     sset_destroy(&if_names);
