@@ -441,6 +441,16 @@
     </group>
   </table>
 
+  <table name="Chassis_Member_ID" title="Replicated gateway members">
+    <p>Each physical member of a replicated gateway publishes its own
+    unicast Geneve endpoint for scale-out load balancer replies.</p>
+    <column name="chassis_name">Shared <ref table="Chassis" column="name"/>
+      identifying the replicated gateway.</column>
+    <column name="member_id">Member number unique within this chassis.
+      Zero is reserved for packets without a gateway binding.</column>
+    <column name="unicast_ip">Unicast IP address of this member.</column>
+  </table>
+
   <table name="Chassis_Private" title="Chassis Private">
     <p>
       Each row in this table maintains per chassis private data that are

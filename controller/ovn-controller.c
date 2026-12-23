@@ -8516,6 +8516,55 @@ ovsdb_idl_loop_next_cfg_inc(struct ovsdb_idl_loop *idl_loop)
     }
 }
 
+static uint16_t
+local_gw_member(const struct ovsrec_open_vswitch_table *table,
+                const char *chassis, const char **ip)
+{
+    const struct ovsrec_open_vswitch *cfg =
+        ovsrec_open_vswitch_table_first(table);
+    if (!cfg || !chassis) {
+        return 0;
+    }
+    const char *id = get_chassis_external_id_value(
+        &cfg->external_ids, chassis, "ovn-replicated-chassis-member-id", NULL);
+    *ip = get_chassis_external_id_value(
+        &cfg->external_ids, chassis, "ovn-replicated-chassis-unicast-ip", NULL);
+    struct in6_addr addr;
+    unsigned int value;
+    return id && str_to_uint(id, 10, &value) && value <= UINT16_MAX
+           && *ip && ip46_parse(*ip, &addr) ? value : 0;
+}
+
+static void
+register_gw_member(struct ovsdb_idl_txn *txn,
+                   const struct sbrec_chassis_member_id_table *members,
+                   const struct ovsrec_open_vswitch_table *ovs_table,
+                   const struct sbrec_chassis *chassis)
+{
+    if (!txn || !chassis) {
+        return;
+    }
+    const char *ip;
+    uint16_t id = local_gw_member(ovs_table, chassis->name, &ip);
+    if (!id) {
+        return;
+    }
+    const struct sbrec_chassis_member_id *member;
+    SBREC_CHASSIS_MEMBER_ID_TABLE_FOR_EACH (member, members) {
+        if (member->member_id == id &&
+            !strcmp(member->chassis_name, chassis->name)) {
+            if (strcmp(member->unicast_ip, ip)) {
+                sbrec_chassis_member_id_set_unicast_ip(member, ip);
+            }
+            return;
+        }
+    }
+    member = sbrec_chassis_member_id_insert(txn);
+    sbrec_chassis_member_id_set_chassis_name(member, chassis->name);
+    sbrec_chassis_member_id_set_member_id(member, id);
+    sbrec_chassis_member_id_set_unicast_ip(member, ip);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -9032,6 +9081,10 @@ main(int argc, char *argv[])
                                       &chassis_private,
                                       sbrec_encaps_index_by_ip_and_type);
             }
+
+            const struct sbrec_chassis_member_id_table *members =
+                sbrec_chassis_member_id_table_get(ovnsb_idl_loop.idl);
+            register_gw_member(ovnsb_idl_txn, members, ovs_table, chassis);
 
             /* If any OVS feature support changed, force a full recompute.
              * 'br_int_dp' is valid only if an OVS transaction is possible.

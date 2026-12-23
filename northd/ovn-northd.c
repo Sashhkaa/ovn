@@ -134,6 +134,9 @@ static const char *rbac_learned_route_auth[] =
 static const char *rbac_learned_route_update[] =
     {"datapath", "logical_port", "ip_prefix", "nexthop", "external_ids"};
 
+static const char *rbac_member_auth[] = {"chassis_name"};
+static const char *rbac_member_update[] = {"unicast_ip"};
+
 static struct rbac_perm_cfg {
     const char *table;
     const char **auth;
@@ -151,6 +154,13 @@ static struct rbac_perm_cfg {
         .update = rbac_chassis_update,
         .n_update = ARRAY_SIZE(rbac_chassis_update),
         .row = NULL
+    },{
+        .table = "Chassis_Member_ID",
+        .auth = rbac_member_auth,
+        .n_auth = ARRAY_SIZE(rbac_member_auth),
+        .insdel = true,
+        .update = rbac_member_update,
+        .n_update = ARRAY_SIZE(rbac_member_update),
     },{
         .table = "Chassis_Private",
         .auth = rbac_chassis_private_auth,
