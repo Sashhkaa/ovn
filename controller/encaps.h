@@ -34,7 +34,9 @@ struct ovsdb_idl;
 struct ovsdb_idl_txn;
 struct ovsrec_bridge;
 struct ovsrec_bridge_table;
+struct sbrec_chassis_member_id_table;
 struct sbrec_chassis_table;
+#define OVN_MEMBER_TUNNEL_PREFIX "ovn-member:"
 struct sbrec_chassis;
 struct sbrec_sb_global;
 struct ovsrec_open_vswitch_table;
@@ -45,6 +47,8 @@ void encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
                 struct ovsdb_idl_txn *ovnsb_idl_txn,
                 const struct ovsrec_bridge *br_int,
                 const struct sbrec_chassis_table *,
+                const struct sbrec_chassis_member_id_table *,
+                const char *member_ip,
                 const struct sbrec_chassis *,
                 const struct sbrec_sb_global *,
                 const struct ovsrec_open_vswitch_table *,

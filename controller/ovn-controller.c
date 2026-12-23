@@ -9139,8 +9139,13 @@ main(int argc, char *argv[])
                                                              chassis->name);
                         sset_destroy(&tmp);
                     }
+                    const char *member_ip;
+                    if (!local_gw_member(ovs_table, chassis->name, &member_ip)) {
+                        member_ip = NULL;
+                    }
                     encaps_run(ovs_idl_txn, ovnsb_idl_txn, br_int,
                                sbrec_chassis_table_get(ovnsb_idl_loop.idl),
+                               members, member_ip,
                                chassis,
                                sbg,
                                ovs_table,

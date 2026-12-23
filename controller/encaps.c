@@ -206,10 +206,11 @@ tunnel_add(struct tunnel_ctx *tc,
            const struct sbrec_sb_global *sbg,
            const struct sbrec_chassis *chassis_rec,
            const struct sbrec_encap *encap, const char *local_ip,
+           const char *remote_ip, const char *tunnel_name,
            const struct ovsrec_open_vswitch_table *ovs_table)
 {
     struct smap options = SMAP_INITIALIZER(&options);
-    smap_add(&options, "remote_ip", encap->ip);
+    smap_add(&options, "remote_ip", remote_ip);
     smap_add(&options, "local_ip", local_ip);
     smap_add(&options, "key", "flow");
     const char *dst_port = smap_get(&encap->options, "dst_port");
@@ -223,10 +224,9 @@ tunnel_add(struct tunnel_ctx *tc,
      * combination of the chassis_name and the remote and local encap-ips to
      * identify a specific tunnel to the remote chassis.
      */
-    tunnel_entry_id = encaps_tunnel_id_create(chassis_rec->name, encap->ip,
+    tunnel_entry_id = encaps_tunnel_id_create(tunnel_name, remote_ip,
                                               local_ip);
-    tunnel_entry_id_old = encaps_tunnel_id_create_legacy(chassis_rec->name,
-                                                         encap->ip);
+    tunnel_entry_id_old = encaps_tunnel_id_create_legacy(tunnel_name, remote_ip);
     if (csum && (!strcmp(csum, "true") || !strcmp(csum, "false"))) {
         smap_add(&options, "csum", csum);
     }
@@ -430,7 +430,8 @@ chassis_tunnel_add(const struct sbrec_chassis *chassis_rec,
             VLOG_DBG("tunnel_add: '%s', local ip: %s", chassis_rec->name,
                      this_chassis->encaps[j]->ip);
             tunnel_add(tc, sbg, chassis_rec, chassis_rec->encaps[i],
-                       this_chassis->encaps[j]->ip, ovs_table);
+                       this_chassis->encaps[j]->ip, chassis_rec->encaps[i]->ip,
+                       chassis_rec->name, ovs_table);
             tuncnt++;
         }
     }
@@ -698,9 +699,48 @@ create_flow_based_tunnels(struct tunnel_ctx *tc,
     sset_destroy(&tunnel_types);
 }
 
+/* Use a separate tunnel key namespace. An ordinary chassis lookup without
+ * an explicit remote IP must never pick a member instead of anycast. */
+static void
+member_tunnels_add(struct tunnel_ctx *tc, const struct sbrec_sb_global *sbg,
+                   const struct sbrec_chassis *peer,
+                   const struct sbrec_chassis_member_id_table *members,
+                   const char *member_ip)
+{
+    const struct sbrec_encap *encap = preferred_encap(peer, tc->this_chassis);
+    if (!encap || get_tunnel_type(encap->type) != GENEVE) {
+        return;
+    }
+    char *name = xasprintf(OVN_MEMBER_TUNNEL_PREFIX "%s", peer->name);
+    /* On the gateway, accept replies sent to our unicast address. */
+    for (size_t i = 0; member_ip && i < peer->n_encaps; i++) {
+        const struct sbrec_encap *remote = peer->encaps[i];
+        if (get_tunnel_type(remote->type) == GENEVE) {
+            tunnel_add(tc, sbg, peer, remote, member_ip, remote->ip, name,
+                       tc->ovs_table);
+        }
+    }
+    const struct sbrec_chassis_member_id *member;
+    SBREC_CHASSIS_MEMBER_ID_TABLE_FOR_EACH (member, members) {
+        if (strcmp(member->chassis_name, peer->name)) {
+            continue;
+        }
+        for (size_t i = 0; i < tc->this_chassis->n_encaps; i++) {
+            const struct sbrec_encap *local = tc->this_chassis->encaps[i];
+            if (get_tunnel_type(local->type) == GENEVE) {
+                tunnel_add(tc, sbg, peer, encap, local->ip,
+                           member->unicast_ip, name, tc->ovs_table);
+            }
+        }
+    }
+    free(name);
+}
+
 static void
 create_port_based_tunnels(struct tunnel_ctx *tc,
                           const struct sbrec_chassis_table *chassis_table,
+                          const struct sbrec_chassis_member_id_table *members,
+                          const char *member_ip,
                           const struct sbrec_sb_global *sbg,
                           const struct sset *transport_zones)
 {
@@ -725,6 +765,7 @@ create_port_based_tunnels(struct tunnel_ctx *tc,
                 continue;
             }
 
+            member_tunnels_add(tc, sbg, chassis_rec, members, member_ip);
             if (chassis_tunnel_add(chassis_rec, sbg, tc->ovs_table, tc,
                                    tc->this_chassis) == 0) {
                 VLOG_INFO("Creating encap for '%s' failed", chassis_rec->name);
@@ -739,6 +780,8 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
            struct ovsdb_idl_txn *ovnsb_idl_txn,
            const struct ovsrec_bridge *br_int,
            const struct sbrec_chassis_table *chassis_table,
+           const struct sbrec_chassis_member_id_table *members,
+           const char *member_ip,
            const struct sbrec_chassis *this_chassis,
            const struct sbrec_sb_global *sbg,
            const struct ovsrec_open_vswitch_table *ovs_table,
@@ -835,7 +878,8 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
     if (use_flow_based) {
         create_flow_based_tunnels(&tc, sbg);
     } else {
-        create_port_based_tunnels(&tc, chassis_table, sbg, transport_zones);
+        create_port_based_tunnels(&tc, chassis_table, members, member_ip,
+                                  sbg, transport_zones);
     }
 
     create_evpn_tunnels(&tc);
