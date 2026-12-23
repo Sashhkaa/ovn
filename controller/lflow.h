@@ -105,6 +105,7 @@ struct uuid;
 #define OFTABLE_EVPN_ARP_LOOKUP           111
 #define OFTABLE_NF_ORIG_INPORT_LEARN      112
 #define OFTABLE_GW_MEMBER_ENCAP           113
+#define OFTABLE_REPLICATED_GW_OUTPUT      114
 
 /* Verify that table regions do not overlap. */
 BUILD_ASSERT_DECL(OFTABLE_LOG_INGRESS_PIPELINE + LOG_PIPELINE_INGRESS_LEN

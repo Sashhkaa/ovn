@@ -72,6 +72,7 @@ struct physical_ctx {
     enum mf_field_id mff_ovn_geneve;
     enum mf_field_id mff_ovn_geneve_gw_member;
     uint16_t local_member_id;
+    const struct sbrec_chassis_member_id_table *members;
     struct shash *local_bindings;
     struct simap *patch_ofports;
     struct hmap *chassis_tunnels;

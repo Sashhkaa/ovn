@@ -5127,6 +5127,8 @@ static void init_physical_ctx(struct engine_node *node,
     p_ctx->mc_group_table = multicast_group_table;
     p_ctx->br_int = br_int;
     p_ctx->chassis_table = chassis_table;
+    p_ctx->members =
+        EN_OVSDB_GET(engine_get_input("SB_chassis_member_id", node));
     p_ctx->chassis = chassis;
     p_ctx->active_tunnels = &rt_data->active_tunnels;
     p_ctx->local_datapaths = &rt_data->local_datapaths;
@@ -7876,6 +7878,7 @@ evpn_mac_binding_sync_sb_port_binding_handler(
 #define SB_NODES \
     SB_NODE(sb_global) \
     SB_NODE(chassis) \
+    SB_NODE(chassis_member_id) \
     SB_NODE(ha_chassis_group) \
     SB_NODE(encap) \
     SB_NODE(address_set) \
@@ -8089,6 +8092,7 @@ inc_proc_ovn_controller_init(
     engine_add_input(&en_pflow_output, &en_northd_options, NULL);
     engine_add_input(&en_pflow_output, &en_ct_zones,
                      pflow_output_ct_zones_handler);
+    engine_add_input(&en_pflow_output, &en_sb_chassis_member_id, NULL);
     engine_add_input(&en_pflow_output, &en_sb_chassis,
                      pflow_lflow_output_sb_chassis_handler);
 

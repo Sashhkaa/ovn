@@ -2205,6 +2205,79 @@ is_nf_inline_port(const struct sbrec_port_binding *binding)
     return is_nf && smap_get(&binding->options, "nf-linked-port");
 }
 
+/* The datapath and redirect port identify the target replicated chassis.
+ * Restrict the regular priority-100 anycast flow to member zero. Other
+ * packets enter the member table, where an unknown ID must never fall back
+ * to an arbitrary replica. */
+static void
+put_replicated_gw_output(const struct physical_ctx *ctx,
+                         const struct sbrec_port_binding *pb,
+                         struct match *anycast,
+                         struct ovn_desired_flow_table *flows)
+{
+    if (!pb->chassis || !ovs_feature_is_supported(OVS_REG32_SUPPORT) ||
+        !ctx->mff_ovn_geneve_gw_member) {
+        return;
+    }
+    const struct uuid *uuid = &pb->header_.uuid;
+    struct ofpbuf actions;
+    ofpbuf_init(&actions, 0);
+    char *name = NULL;
+    const struct sbrec_chassis_member_id *member;
+    SBREC_CHASSIS_MEMBER_ID_TABLE_FOR_EACH (member, ctx->members) {
+        if (strcmp(member->chassis_name, pb->chassis->name)) {
+            continue;
+        }
+        if (!name) {
+            name = xasprintf(OVN_MEMBER_TUNNEL_PREFIX "%s", pb->chassis->name);
+            put_resubmit(OFTABLE_REPLICATED_GW_OUTPUT, &actions);
+            ofctrl_add_flow(flows, OFTABLE_REMOTE_OUTPUT, 99, uuid->parts[0],
+                            anycast, &actions, uuid);
+            ofpbuf_clear(&actions);
+            ofctrl_add_flow(flows, OFTABLE_REPLICATED_GW_OUTPUT, 0,
+                            uuid->parts[0], anycast, &actions, uuid);
+        }
+        for (size_t i = 0; i < ctx->n_encap_ips; i++) {
+            const char *local = ctx->encap_ips[i];
+            ofp_port_t port;
+            ofpbuf_clear(&actions);
+            if (ctx->use_flow_based_tunnels) {
+                port = get_flow_based_tunnel_port(GENEVE, ctx->flow_tunnels);
+                if (!port) {
+                    continue;
+                }
+                put_flow_based_encapsulation(ctx->mff_ovn_geneve, GENEVE,
+                                             local, member->unicast_ip,
+                                             pb->datapath, pb->tunnel_key,
+                                             false, &actions);
+            } else {
+                const struct chassis_tunnel *tun = chassis_tunnel_find(
+                    ctx->chassis_tunnels, name, member->unicast_ip, local);
+                if (!tun || tun->type != GENEVE) {
+                    continue;
+                }
+                port = tun->ofport;
+                put_encapsulation(ctx->mff_ovn_geneve, tun, pb->datapath,
+                                  pb->tunnel_key, false, &actions);
+            }
+            ofpact_put_OUTPUT(&actions)->port = port;
+            struct match match = *anycast;
+            match_set_reg_masked(&match, MFF_LOG_ENCAP_ID - MFF_REG0,
+                                 i << 16, 0xffff0000);
+            match_set_reg_masked(&match, MFF_LOG_GW_MEMBER - MFF_REG0,
+                                 member->member_id, UINT16_MAX);
+            ofctrl_add_flow(flows, OFTABLE_REPLICATED_GW_OUTPUT, 100,
+                            uuid->parts[0], &match, &actions, uuid);
+        }
+    }
+    if (name) {
+        match_set_reg_masked(anycast, MFF_LOG_GW_MEMBER - MFF_REG0,
+                             0, UINT16_MAX);
+        free(name);
+    }
+    ofpbuf_uninit(&actions);
+}
+
 static void
 consider_port_binding(const struct physical_ctx *ctx,
                       const struct sbrec_port_binding *binding,
@@ -2716,6 +2789,10 @@ consider_port_binding(const struct physical_ctx *ctx,
     ofpbuf_clear(ofpacts_p);
     match_outport_dp_and_port_keys(&match, dp_key, port_key);
 
+    if (type == LP_CHASSISREDIRECT &&
+        (!redirect_type || strcasecmp(redirect_type, "bridged"))) {
+        put_replicated_gw_output(ctx, binding, &match, flow_table);
+    }
     if (redirect_type && !strcasecmp(redirect_type, "bridged")) {
         put_remote_port_redirect_bridged(
             binding, type, ctx->local_datapaths, ld,
