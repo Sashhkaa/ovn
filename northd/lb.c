@@ -460,6 +460,7 @@ ovn_northd_lb_init(struct ovn_northd_lb *lb,
     }
     lb->affinity_timeout = affinity_timeout;
 
+    lb->scale_out = smap_get_bool(&nbrec_lb->options, "scale-out", false);
     lb->use_stateless_nat = smap_get_bool(&nbrec_lb->options,
                                           "use_stateless_nat", false);
 

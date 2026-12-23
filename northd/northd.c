@@ -14531,6 +14531,39 @@ build_scale_out_switch_flows(struct lflow_table *lflows,
                   "gw_member_id = ct_label.gw_member_id; next;", ref);
 }
 
+/* Match before ct_dnat rewrites established packets. The VIP and its port
+ * are still visible here, including on the affinity fast path. The normal
+ * DNAT and reverse NAT stages remain responsible for the translation. */
+static void
+build_scale_out_router_flows(struct lflow_table *lflows,
+                             struct ovn_datapath *lr,
+                             const struct ovn_northd_lb *lb,
+                             struct lflow_ref *ref)
+{
+    const struct ovn_port *dgp = vector_get(&lr->l3dgw_ports, 0,
+                                            const struct ovn_port *);
+    struct ds match = DS_EMPTY_INITIALIZER;
+    for (size_t i = 0; i < lb->n_vips; i++) {
+        const struct ovn_lb_vip *vip = &lb->vips[i];
+        if (vector_is_empty(&vip->backends)) {
+            continue;
+        }
+        ds_clear(&match);
+        ds_put_format(&match, "is_chassis_resident(%s) && ip%d.dst == %s",
+                      dgp->cr_port->json_key,
+                      vip->address_family == AF_INET ? 4 : 6, vip->vip_str);
+        if (vip->port_str) {
+            ds_put_format(&match, " && %s.dst == %s", lb->proto,
+                          vip->port_str);
+        }
+        ovn_lflow_add(lflows, lr, S_ROUTER_IN_DEFRAG,
+                      vip->port_str ? 115 : 105, ds_cstr(&match),
+                      "flags.lb_scale_out = 1; ct_dnat;", ref,
+                      WITH_HINT(&lb->nlb->header_));
+    }
+    ds_destroy(&match);
+}
+
 static void
 build_lrouter_flows_for_lb(struct ovn_lb_datapaths *lb_dps,
                            const struct chassis_features *features,
@@ -14549,14 +14582,15 @@ build_lrouter_flows_for_lb(struct ovn_lb_datapaths *lb_dps,
     }
 
     const struct ovn_northd_lb *lb = lb_dps->lb;
-    if (features->reg32 && !lb->is_distributed && !lb->use_stateless_nat &&
-        smap_get_bool(&lb->nlb->options, "scale-out", false)) {
+    if (lb->scale_out && features->reg32 && !lb->is_distributed &&
+        !lb->use_stateless_nat) {
         DYNAMIC_BITMAP_FOR_EACH_1 (index, &lb_dps->nb_lr_map) {
             struct ovn_datapath *lr = sparse_array_get(&lr_datapaths->dps,
                                                        index);
             if (vector_len(&lr->l3dgw_ports) != 1) {
                 continue;
             }
+            build_scale_out_router_flows(lflows, lr, lb, lb_dps->lflow_ref);
             struct ovn_datapath *sw;
             VECTOR_FOR_EACH (&lr->ls_peers, sw) {
                 build_scale_out_switch_flows(lflows, sw, lb,

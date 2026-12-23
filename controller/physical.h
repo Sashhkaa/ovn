@@ -47,7 +47,6 @@ struct local_nonvif_data;
 /* Experimental non-critical option in the OVN class. */
 #define OVN_GENEVE_GW_MEMBER_CLASS OVN_GENEVE_CLASS
 #define OVN_GENEVE_GW_MEMBER_TYPE 0x01
- /* in used first 16 bit */
 #define OVN_GENEVE_GW_MEMBER_LEN 4
 
 struct physical_debug {

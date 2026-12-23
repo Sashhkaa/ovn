@@ -2910,6 +2910,18 @@ or
         <code>false</code> by default.
       </column>
 
+      <column name="options" key="scale-out"
+              type='{"type": "boolean"}'>
+        Enables stateful load balancing across replicas of a single
+        distributed gateway port. Each gateway selects a backend and keeps
+        its own NAT state. The backend chassis records the gateway member
+        ID received over Geneve and directs replies to that member's
+        unicast address. This requires OVS with 32 registers, a directly
+        connected backend switch and stable inbound ECMP. Existing
+        connections may break if the gateway fails. Defaults to false.
+        Ignored for distributed or stateless load balancers.
+      </column>
+
       <column name="options" key="use_stateless_nat"
               type='{"type": "boolean"}'>
         If the load balancer is configured with <code>use_stateless_nat</code>

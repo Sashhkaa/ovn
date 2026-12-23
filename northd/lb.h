@@ -80,6 +80,7 @@ struct ovn_northd_lb {
     bool is_distributed;
 
     bool use_stateless_nat;
+    bool scale_out;
 
     char *hairpin_snat_ip;
 };

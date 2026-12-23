@@ -3117,6 +3117,21 @@
   </diagram>
 
   <p>
+    A second, experimental Geneve option (class 0x0102, type 0x01) carries
+    a 32-bit value. The upper 16 bits are zero. If a scale-out load balancer
+    set bit 0 of register 16, the lower 16 bits contain the sending gateway
+    member ID. Otherwise the value is zero. The receiver copies the ID into
+    the low 16 bits of register 17. Both registers survive logical patch
+    ports and the transition to the logical egress pipeline.
+  </p>
+  <p>
+    The backend switch stores the ID in bits 32 through 47 of the connection
+    label in the backend port zone. Replies recover the ID into register 17.
+    The chassisredirect port selects the gateway group and the ID selects
+    the unicast tunnel within that group.
+  </p>
+
+  <p>
     For connecting to gateways, in addition to Geneve, OVN supports VXLAN,
     because VXLAN-only support is common on top-of-rack (ToR) switches.
     Currently, gateways have a feature set that matches the capabilities as

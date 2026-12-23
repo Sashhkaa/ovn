@@ -109,6 +109,19 @@
         restrictions of such a setup.
       </p></dd>
 
+      <dt><code>external_ids:ovn-replicated-chassis-member-id</code></dt>
+      <dd>Physical member number from 1 to 65535, unique among nodes
+        sharing this <code>system-id</code>. Configure together with
+        <code>ovn-replicated-chassis-unicast-ip</code> for scale-out load
+        balancing.</dd>
+
+      <dt><code>external_ids:ovn-replicated-chassis-unicast-ip</code></dt>
+      <dd>Unicast Geneve endpoint for replies to this member. Configure
+        this address locally in addition to the shared anycast address.
+        The controller publishes the pair in the Southbound
+        <code>Chassis_Member_ID</code> table. Remove stale entries manually
+        before reusing an ID.</dd>
+
       <dt><code>external_ids:hostname</code></dt>
       <dd>The hostname to use in the Chassis table.</dd>
 
