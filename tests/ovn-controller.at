@@ -4641,3 +4641,44 @@ OVN_CLEANUP([hv2], [hv1
 /No encap type and\/or ip on chassis 'hv1'. Deleting chassis/d])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([Scale-out LB - replicated gateway registration and tunnels])
+ovn_start
+net_add n1
+sim_add gw
+as gw
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.0.2.100 24 geneve
+check ovs-vsctl set Open_vSwitch . \
+    external_ids:ovn-replicated-chassis-member-id=1 \
+    external_ids:ovn-replicated-chassis-unicast-ip=192.0.2.1
+wait_row_count Chassis_Member_ID 1 chassis_name=gw member_id=1 unicast_ip=192.0.2.1
+
+# Simulate a second controller sharing the same chassis.
+check_uuid ovn-sbctl create Chassis_Member_ID chassis_name=gw \
+    member_id=2 unicast_ip=192.0.2.2
+sim_add hv
+as hv
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.0.2.20 24 geneve
+for remote in 192.0.2.100 192.0.2.1 192.0.2.2; do
+    OVS_WAIT_UNTIL([test -n "$(ovs-vsctl --bare --columns=name find Interface \
+        type=geneve options:remote_ip=$remote)"])
+done
+as gw
+OVS_WAIT_UNTIL([test -n "$(ovs-vsctl --bare --columns=name find Interface \
+    type=geneve options:remote_ip=192.0.2.20 options:local_ip=192.0.2.1)"])
+check ovs-vsctl set Open_vSwitch . \
+    external_ids:ovn-replicated-chassis-unicast-ip=192.0.2.3
+wait_row_count Chassis_Member_ID 1 chassis_name=gw member_id=1 unicast_ip=192.0.2.3
+wait_row_count Chassis_Member_ID 1 chassis_name=gw member_id=2 unicast_ip=192.0.2.2
+as hv
+OVS_WAIT_UNTIL([test -n "$(ovs-vsctl --bare --columns=name find Interface \
+    type=geneve options:remote_ip=192.0.2.3)"])
+OVS_WAIT_UNTIL([test -z "$(ovs-vsctl --bare --columns=name find Interface \
+    type=geneve options:remote_ip=192.0.2.1)"])
+
+OVN_CLEANUP([hv], [gw])
+AT_CLEANUP
+])

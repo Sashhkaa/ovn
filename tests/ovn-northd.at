@@ -26999,3 +26999,42 @@ CHECK_NO_CHANGE_AFTER_RECOMPUTE
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([Scale-out LB - router and backend CT flows])
+ovn_start
+
+check ovn-sbctl chassis-add gw geneve 192.0.2.10
+check ovn-sbctl set Chassis gw other_config:ovn-32-registers=true
+check ovn-nbctl lr-add lr
+check ovn-nbctl lrp-add lr public 00:00:00:01:01:01 192.0.2.1/24
+check ovn-nbctl lrp-set-gateway-chassis public gw 10
+check ovn-nbctl lrp-add lr private 00:00:00:01:01:02 10.0.0.1/24
+check ovn-nbctl ls-add sw
+check ovn-nbctl lsp-add sw sw-lr
+check ovn-nbctl lsp-set-type sw-lr router
+check ovn-nbctl lsp-set-options sw-lr router-port=private
+check ovn-nbctl lsp-set-addresses sw-lr router
+check ovn-nbctl lb-add lb 192.0.2.2:443 10.0.0.2:8443,10.0.0.3:8443 tcp
+check ovn-nbctl --wait=sb lr-lb-add lr lb
+AT_CHECK([ovn-sbctl dump-flows lr | grep lb_scale_out], [1])
+
+check ovn-nbctl --wait=sb set Load_Balancer lb options:scale-out=true
+ovn-sbctl dump-flows lr > lrflows
+ovn-sbctl dump-flows sw > swflows
+AT_CAPTURE_FILE([lrflows])
+AT_CAPTURE_FILE([swflows])
+AT_CHECK([grep -q 'lr_in_defrag.*tcp.dst == 443.*flags.lb_scale_out = 1; ct_dnat;' lrflows])
+AT_CHECK([grep -q 'lr_in_dnat.*ct_lb_mark.*backends=' lrflows])
+AT_CHECK([grep -q 'ls_out_pre_stateful.*gw_member_id != 0.*ct_next;' swflows])
+AT_CHECK([grep -q 'ls_in_pre_stateful.*ip4.src == 10.0.0.3.*ct_next;' swflows])
+AT_CHECK([grep -q 'ls_out_stateful.*ct_commit { ct_label.gw_member_id = gw_member_id;' swflows])
+AT_CHECK([grep -q 'ls_in_stateful.*ct.est && ct.rpl.*gw_member_id = ct_label.gw_member_id;' swflows])
+check ovn-nbctl --wait=sb acl-add sw to-lport 100 ip4 allow-related
+AT_CHECK([ovn-sbctl dump-flows sw | grep -q 'ls_out_stateful.*ct_label.acl_id = .*ct_label.gw_member_id = gw_member_id;'])
+check ovn-nbctl --wait=sb set Load_Balancer lb options:scale-out=false
+AT_CHECK([ovn-sbctl dump-flows | grep -E 'lb_scale_out|gw_member_id'], [1])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
