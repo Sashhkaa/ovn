@@ -237,6 +237,9 @@ ovn_init_symtab(struct shash *symtab)
 
     expr_symtab_add_field_scoped(symtab, "ct_label", MFF_CT_LABEL, NULL,
                                  false, WR_CT_COMMIT);
+    /* Switch port zones never store the router ECMP reply MAC. */
+    expr_symtab_add_subfield_scoped(symtab, "ct_label.gw_member_id", NULL,
+                                    "ct_label[32..47]", WR_CT_COMMIT);
     expr_symtab_add_subfield_scoped(symtab, "ct_label.ecmp_reply_eth", NULL,
                                     "ct_label["
                                     OVN_CT_STR(OVN_CT_ECMP_ETH_1ST_BIT) ".."

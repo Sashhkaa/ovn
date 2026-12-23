@@ -9704,6 +9704,21 @@ build_lb_rules(struct lflow_table *lflows, struct ovn_lb_datapaths *lb_dps,
     }
 }
 
+/* Keep ACL metadata and the gateway binding in the same CT commit. */
+#define LS_ACL_COMMIT_COMMON \
+    "ct_mark.blocked = 0; " \
+    "ct_mark.allow_established = " REGBIT_ACL_PERSIST_ID "; "
+#define LS_ACL_COMMIT_IDS \
+    "ct_label.acl_id = " REG_ACL_ID "; " \
+    "ct_label.nf = 0; ct_label.nf_id = 0; "
+#define LS_ACL_COMMIT LS_ACL_COMMIT_COMMON LS_ACL_COMMIT_IDS
+#define LS_ACL_COMMIT_WITH_LABEL \
+    LS_ACL_COMMIT_COMMON \
+    "ct_mark.obs_stage = " REGBIT_ACL_OBS_STAGE "; " \
+    "ct_mark.obs_collector_id = " REG_OBS_COLLECTOR_ID_EST "; " \
+    "ct_label.obs_point_id = " REG_OBS_POINT_ID_EST "; " \
+    LS_ACL_COMMIT_IDS
+
 static void
 build_stateful(struct ovn_datapath *od, struct lflow_table *lflows,
                struct lflow_ref *lflow_ref)
@@ -9724,17 +9739,7 @@ build_stateful(struct ovn_datapath *od, struct lflow_table *lflows,
      * We always set ct_mark.blocked to 0 here as
      * any packet that makes it this far is part of a connection we
      * want to allow to continue. */
-    ds_put_cstr(&actions,
-                 "ct_commit { "
-                    "ct_mark.blocked = 0; "
-                    "ct_mark.allow_established = " REGBIT_ACL_PERSIST_ID "; "
-                    "ct_mark.obs_stage = " REGBIT_ACL_OBS_STAGE "; "
-                    "ct_mark.obs_collector_id = " REG_OBS_COLLECTOR_ID_EST "; "
-                    "ct_label.obs_point_id = " REG_OBS_POINT_ID_EST "; "
-                    "ct_label.acl_id = " REG_ACL_ID "; "
-                    "ct_label.nf = 0; "
-                    "ct_label.nf_id = 0; "
-                  "}; next;");
+    ds_put_cstr(&actions, "ct_commit { " LS_ACL_COMMIT_WITH_LABEL "}; next;");
     ovn_lflow_add(lflows, od, S_SWITCH_IN_STATEFUL, 100,
                   REGBIT_CONNTRACK_COMMIT" == 1 && "
                   REGBIT_ACL_LABEL" == 1",
@@ -9751,14 +9756,7 @@ build_stateful(struct ovn_datapath *od, struct lflow_table *lflows,
      * any packet that makes it this far is part of a connection we
      * want to allow to continue. */
     ds_clear(&actions);
-    ds_put_cstr(&actions,
-                "ct_commit { "
-                   "ct_mark.blocked = 0; "
-                   "ct_mark.allow_established = " REGBIT_ACL_PERSIST_ID "; "
-                   "ct_label.acl_id = " REG_ACL_ID "; "
-                   "ct_label.nf = 0; "
-                   "ct_label.nf_id = 0; "
-                "}; next;");
+    ds_put_cstr(&actions, "ct_commit { " LS_ACL_COMMIT "}; next;");
     ovn_lflow_add(lflows, od, S_SWITCH_IN_STATEFUL, 100,
                   REGBIT_CONNTRACK_COMMIT" == 1 && "
                   REGBIT_ACL_LABEL" == 0",
@@ -14483,8 +14481,59 @@ build_lrouter_allow_vip_traffic_template(struct lflow_table *lflows,
  * fixed ordering relative to the NAT flows must apply the same offset. */
 #define NAT_PRIORITY_DGP_OFFSET 128
 
+/* Incoming tunnel packets enter LS egress. Replies originate on the same
+ * switch port, so both lookups use the backend's CT zone. Keep the normal
+ * pre-stateful lookup when ACL or load balancer rules already requested it. */
+static void
+build_scale_out_switch_flows(struct lflow_table *lflows,
+                             struct ovn_datapath *sw,
+                             const struct ovn_northd_lb *lb,
+                             struct lflow_ref *ref)
+{
+    ovn_lflow_add(lflows, sw, S_SWITCH_OUT_PRE_STATEFUL, 90,
+                  "ip && gw_member_id != 0", "ct_next;", ref);
+
+    /* The reply has no member ID yet. Limit extra lookups to backend IPs. */
+    struct ds match = DS_EMPTY_INITIALIZER;
+    for (size_t i = 0; i < lb->n_vips; i++) {
+        const struct ovn_lb_vip *vip = &lb->vips[i];
+        const struct ovn_lb_backend *backend;
+        VECTOR_FOR_EACH_PTR (&vip->backends, backend) {
+            ds_clear(&match);
+            ds_put_format(&match, "ip%d.src == %s",
+                          vip->address_family == AF_INET ? 4 : 6,
+                          backend->ip_str);
+            ovn_lflow_add(lflows, sw, S_SWITCH_IN_PRE_STATEFUL, 90,
+                          ds_cstr(&match), "ct_next;", ref);
+        }
+    }
+    ds_destroy(&match);
+
+    /* Do not change the binding on retransmission or on an ACL recheck. */
+#define GW_NEW "ct.new && !ct.rpl && gw_member_id != 0 && " \
+               "ct_label.gw_member_id == 0"
+#define GW_SAVE "ct_label.gw_member_id = gw_member_id; "
+    ovn_lflow_add(lflows, sw, S_SWITCH_OUT_STATEFUL, 90, GW_NEW,
+                  "ct_commit { " GW_SAVE "}; next;", ref);
+    ovn_lflow_add(lflows, sw, S_SWITCH_OUT_STATEFUL, 105,
+                  GW_NEW " && " REGBIT_CONNTRACK_COMMIT " == 1 && "
+                  REGBIT_ACL_LABEL " == 0",
+                  "ct_commit { " LS_ACL_COMMIT GW_SAVE "}; next;", ref);
+    ovn_lflow_add(lflows, sw, S_SWITCH_OUT_STATEFUL, 105,
+                  GW_NEW " && " REGBIT_CONNTRACK_COMMIT " == 1 && "
+                  REGBIT_ACL_LABEL " == 1",
+                  "ct_commit { " LS_ACL_COMMIT_WITH_LABEL GW_SAVE "}; next;",
+                  ref);
+#undef GW_SAVE
+#undef GW_NEW
+    ovn_lflow_add(lflows, sw, S_SWITCH_IN_STATEFUL, 90,
+                  "ct.est && ct.rpl && ct_label.gw_member_id != 0",
+                  "gw_member_id = ct_label.gw_member_id; next;", ref);
+}
+
 static void
 build_lrouter_flows_for_lb(struct ovn_lb_datapaths *lb_dps,
+                           const struct chassis_features *features,
                            struct lflow_table *lflows,
                            const struct shash *meter_groups,
                            const struct ovn_datapaths *lr_datapaths,
@@ -14500,6 +14549,21 @@ build_lrouter_flows_for_lb(struct ovn_lb_datapaths *lb_dps,
     }
 
     const struct ovn_northd_lb *lb = lb_dps->lb;
+    if (features->reg32 && !lb->is_distributed && !lb->use_stateless_nat &&
+        smap_get_bool(&lb->nlb->options, "scale-out", false)) {
+        DYNAMIC_BITMAP_FOR_EACH_1 (index, &lb_dps->nb_lr_map) {
+            struct ovn_datapath *lr = sparse_array_get(&lr_datapaths->dps,
+                                                       index);
+            if (vector_len(&lr->l3dgw_ports) != 1) {
+                continue;
+            }
+            struct ovn_datapath *sw;
+            VECTOR_FOR_EACH (&lr->ls_peers, sw) {
+                build_scale_out_switch_flows(lflows, sw, lb,
+                                             lb_dps->lflow_ref);
+            }
+        }
+    }
     for (size_t i = 0; i < lb->n_vips; i++) {
         struct ovn_lb_vip *lb_vip = &lb->vips[i];
 
@@ -21079,7 +21143,8 @@ build_lflows_thread(void *arg)
                     build_lrouter_defrag_flows_for_lb(lb_dps, lsi->lflows,
                                                       lsi->lr_datapaths,
                                                       &lsi->match);
-                    build_lrouter_flows_for_lb(lb_dps, lsi->lflows,
+                    build_lrouter_flows_for_lb(lb_dps, lsi->features,
+                                               lsi->lflows,
                                                lsi->meter_groups,
                                                lsi->lr_datapaths,
                                                lsi->lr_stateful_table,
@@ -21342,7 +21407,8 @@ build_lswitch_and_lrouter_flows(
                                                &lsi.match);
             build_lrouter_defrag_flows_for_lb(lb_dps, lsi.lflows,
                                               lsi.lr_datapaths, &lsi.match);
-            build_lrouter_flows_for_lb(lb_dps, lsi.lflows, lsi.meter_groups,
+            build_lrouter_flows_for_lb(lb_dps, lsi.features,
+                                       lsi.lflows, lsi.meter_groups,
                                        lsi.lr_datapaths, lsi.lr_stateful_table,
                                        lsi.ls_ports, svc_mons_data,
                                        &lsi.match, &lsi.actions);
@@ -21692,7 +21758,8 @@ lflow_handle_northd_lb_changes(struct tracked_lbs *trk_lbs,
                                            &match);
         build_lrouter_defrag_flows_for_lb(lb_dps, lflows,
                                           lflow_input->lr_datapaths, &match);
-        build_lrouter_flows_for_lb(lb_dps, lflows,
+        build_lrouter_flows_for_lb(lb_dps, lflow_input->features,
+                                   lflows,
                                    lflow_input->meter_groups,
                                    lflow_input->lr_datapaths,
                                    lflow_input->lr_stateful_table,
