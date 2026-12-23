@@ -2939,7 +2939,7 @@ en_ct_zones_is_valid(struct engine_node *node OVS_UNUSED)
 
 struct ed_type_mff_ovn_geneve {
     enum mf_field_id mff_ovn_geneve;
-    enum mf_field_id mff_ovn_geneve_route_selector;
+    enum mf_field_id mff_ovn_geneve_gw_member;
 };
 
 static void *
@@ -2955,22 +2955,25 @@ en_mff_ovn_geneve_cleanup(void *data OVS_UNUSED)
 {
 }
 
+static uint16_t local_gw_member(const struct ovsrec_open_vswitch_table *,
+                                const char *, const char **);
+
 static enum engine_node_state
 en_mff_ovn_geneve_run(const struct engine_context *eng_ctx OVS_UNUSED,
                       struct engine_node *node OVS_UNUSED, void *data)
 {
     struct ed_type_mff_ovn_geneve *ed = data;
     enum mf_field_id old_geneve = ed->mff_ovn_geneve;
-    enum mf_field_id old_selector = ed->mff_ovn_geneve_route_selector;
+    enum mf_field_id old_member = ed->mff_ovn_geneve_gw_member;
 
     ed->mff_ovn_geneve =
         ofctrl_get_mf_field_id_ovn_geneve_base();
-    ed->mff_ovn_geneve_route_selector =
-        ofctrl_get_mf_field_id_ovn_geneve_route_selector();
+    ed->mff_ovn_geneve_gw_member =
+        ofctrl_get_mf_field_id_ovn_geneve_gw_member();
 
-    return (ed->mff_ovn_geneve != old_geneve ? EN_UPDATED : 0)
-            | (ed->mff_ovn_geneve_route_selector != old_selector
-            ? EN_UPDATED : 0);
+    return (ed->mff_ovn_geneve != old_geneve ||
+            ed->mff_ovn_geneve_gw_member != old_member)
+           ? EN_UPDATED : EN_UNCHANGED;
 }
 
 /* Stores the load balancers that are applied to the datapath 'dp'. */
@@ -5129,8 +5132,11 @@ static void init_physical_ctx(struct engine_node *node,
     p_ctx->local_datapaths = &rt_data->local_datapaths;
     p_ctx->ct_zones = ct_zones;
     p_ctx->mff_ovn_geneve = ed_mff_ovn_geneve->mff_ovn_geneve;
-    p_ctx->mff_ovn_geneve_route_selector =
-        ed_mff_ovn_geneve->mff_ovn_geneve_route_selector;
+    const char *member_ip;
+    p_ctx->local_member_id = local_gw_member(ovs_table, chassis_id,
+                                             &member_ip);
+    p_ctx->mff_ovn_geneve_gw_member =
+        ed_mff_ovn_geneve->mff_ovn_geneve_gw_member;
     p_ctx->local_bindings = &rt_data->lbinding_data.bindings;
     p_ctx->patch_ofports = &non_vif_data->patch_ofports;
     p_ctx->chassis_tunnels = &non_vif_data->chassis_tunnels;

@@ -44,11 +44,11 @@ struct local_nonvif_data;
 #define OVN_GENEVE_TYPE 0x80     /* Critical option. */
 #define OVN_GENEVE_LEN 4
 
-/* Assigned Geneve class for OVN route selector. */
-#define OVN_GENEVE_ROUTE_SELECTOR_CLASS 0x0101
-#define OVN_GENEVE_ROUTE_SELECTOR_TYPE 0x81
+/* Experimental non-critical option in the OVN class. */
+#define OVN_GENEVE_GW_MEMBER_CLASS OVN_GENEVE_CLASS
+#define OVN_GENEVE_GW_MEMBER_TYPE 0x01
  /* in used first 16 bit */
-#define OVN_GENEVE_ROUTE_SELECTOR_LEN 4
+#define OVN_GENEVE_GW_MEMBER_LEN 4
 
 struct physical_debug {
     uint32_t collector_set_id;
@@ -70,7 +70,8 @@ struct physical_ctx {
     struct hmap *local_datapaths;
     const struct shash *ct_zones;
     enum mf_field_id mff_ovn_geneve;
-    enum mf_field_id mff_ovn_geneve_route_selector;
+    enum mf_field_id mff_ovn_geneve_gw_member;
+    uint16_t local_member_id;
     struct shash *local_bindings;
     struct simap *patch_ofports;
     struct hmap *chassis_tunnels;

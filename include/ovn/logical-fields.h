@@ -68,8 +68,9 @@ CHECK_REG(INPORT);
 CHECK_REG(OUTPORT);
 #define MFF_LOG_TUN_OFPORT MFF_REG5   /* 16..31 of the 32 bits */
 CHECK_REG(TUN_OFPORT);
-#define MFF_LOG_ROUTE_SELECTOR MFF_REG7
-CHECK_REG(ROUTE_SELECTOR);
+/* Persistent across patch ports. Requires OVS_REG32_SUPPORT. */
+#define MFF_LOG_LB_SCALE_OUT MFF_REG16 /* Bit 0. */
+#define MFF_LOG_GW_MEMBER MFF_REG17    /* Bits 0..15. */
 
 /* Logical registers.
  *

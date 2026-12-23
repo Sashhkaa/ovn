@@ -405,7 +405,7 @@ static void ofctrl_meter_bands_clear(void);
  * S_CLEAR_FLOWS or S_UPDATE_FLOWS, this is really the option we have. */
 static enum mf_field_id mff_ovn_geneve;
 
-static enum mf_field_id mff_ovn_geneve_route_selector;
+static enum mf_field_id mff_ovn_geneve_gw_member;
 /* Indicates if we just went through the S_CLEAR_FLOWS state, which means we
  * need to perform a one time deletion for all the existing flows, groups and
  * meters. This can happen during initialization or OpenFlow reconnection
@@ -494,69 +494,57 @@ run_S_TLV_TABLE_REQUESTED(void)
 static bool
 process_tlv_table_reply(const struct ofputil_tlv_table_reply *reply)
 {
-    const struct ofputil_tlv_map *map;
-    uint64_t md_free = UINT64_MAX;
+    struct ofputil_tlv_map wanted[] = {
+        { .option_class = OVN_GENEVE_CLASS, .option_type = OVN_GENEVE_TYPE,
+          .option_len = OVN_GENEVE_LEN },
+        { .option_class = OVN_GENEVE_GW_MEMBER_CLASS,
+          .option_type = OVN_GENEVE_GW_MEMBER_TYPE,
+          .option_len = OVN_GENEVE_GW_MEMBER_LEN },
+    };
+    enum mf_field_id *fields[] = { &mff_ovn_geneve, &mff_ovn_geneve_gw_member };
+    BUILD_ASSERT(ARRAY_SIZE(fields) == ARRAY_SIZE(wanted));
     BUILD_ASSERT(TUN_METADATA_NUM_OPTS == 64);
-
+    uint64_t available = UINT64_MAX;
+    mff_ovn_geneve = mff_ovn_geneve_gw_member = 0;
+    const struct ofputil_tlv_map *map;
     LIST_FOR_EACH (map, list_node, &reply->mappings) {
-        if (map->option_class == OVN_GENEVE_CLASS
-            && map->option_type == OVN_GENEVE_TYPE
-            && map->option_len == OVN_GENEVE_LEN) {
-            if (map->index >= TUN_METADATA_NUM_OPTS) {
-                VLOG_ERR("desired Geneve tunnel option 0x%"PRIx16","
-                         "%"PRIu8",%"PRIu8" already in use with "
-                         "unsupported index %"PRIu16,
-                         map->option_class, map->option_type,
-                         map->option_len, map->index);
-                return false;
-            } else {
-                mff_ovn_geneve = MFF_TUN_METADATA0 + map->index;
-                state = S_WAIT_BEFORE_CLEAR;
-                /* alocate next index for route selector tlv */
-                /* TODO: handle case of setting this option
-                   from the command line. */
-                if (ovs_list_size(&reply->mappings) > map->index + 1) {
-                    mff_ovn_geneve_route_selector =
-                        MFF_TUN_METADATA0 + map->index + 1;
-                }
-                return true;
-            }
-        }
-
         if (map->index < TUN_METADATA_NUM_OPTS) {
-            md_free &= ~(UINT64_C(1) << map->index);
+            available &= ~(UINT64_C(1) << map->index);
+        }
+        for (size_t i = 0; i < ARRAY_SIZE(wanted); i++) {
+            if (map->option_class != wanted[i].option_class ||
+                map->option_type != wanted[i].option_type) {
+                continue;
+            }
+            if (map->option_len != wanted[i].option_len ||
+                map->index >= TUN_METADATA_NUM_OPTS) {
+                VLOG_ERR("Incompatible Geneve mapping for type %u",
+                         map->option_type);
+                return false;
+            }
+            *fields[i] = MFF_TUN_METADATA0 + map->index;
         }
     }
 
-    VLOG_DBG("OVN Geneve option not found");
-    if (!md_free) {
-        VLOG_ERR("no Geneve options free for use by OVN");
-        return false;
-    }
-
-    /* TODO: This works but its look ugly, remove code duplicate */
-    unsigned int index = rightmost_1bit_idx(md_free);
-    mff_ovn_geneve = MFF_TUN_METADATA0 + index;
-    struct ofputil_tlv_map tm_ovn_geneve;
-    tm_ovn_geneve.option_class = OVN_GENEVE_CLASS;
-    tm_ovn_geneve.option_type = OVN_GENEVE_TYPE;
-    tm_ovn_geneve.option_len = OVN_GENEVE_LEN;
-    tm_ovn_geneve.index = index;
-    index++;
-
-    mff_ovn_geneve_route_selector = MFF_TUN_METADATA0 + index;
-    struct ofputil_tlv_map tm_route_selector;
-    tm_route_selector.option_class = OVN_GENEVE_ROUTE_SELECTOR_CLASS;
-    tm_route_selector.option_type = OVN_GENEVE_ROUTE_SELECTOR_TYPE;
-    tm_route_selector.option_len = OVN_GENEVE_ROUTE_SELECTOR_LEN;
-    tm_route_selector.index = index;
-
-    struct ofputil_tlv_table_mod ttm;
-    ttm.command = NXTTMC_ADD;
+    struct ofputil_tlv_table_mod ttm = { .command = NXTTMC_ADD };
     ovs_list_init(&ttm.mappings);
-    ovs_list_push_back(&ttm.mappings, &tm_ovn_geneve.list_node);
-    ovs_list_push_back(&ttm.mappings, &tm_route_selector.list_node);
-
+    for (size_t i = 0; i < ARRAY_SIZE(wanted); i++) {
+        if (*fields[i]) {
+            continue;
+        }
+        if (!available) {
+            VLOG_ERR("No free Geneve option for type %u", wanted[i].option_type);
+            return false;
+        }
+        wanted[i].index = rightmost_1bit_idx(available);
+        available &= available - 1;
+        *fields[i] = MFF_TUN_METADATA0 + wanted[i].index;
+        ovs_list_push_back(&ttm.mappings, &wanted[i].list_node);
+    }
+    if (ovs_list_is_empty(&ttm.mappings)) {
+        state = S_WAIT_BEFORE_CLEAR;
+        return true;
+    }
     xid = queue_msg(ofputil_encode_tlv_table_mod(OFP15_VERSION, &ttm));
     xid2 = queue_msg(ofputil_encode_barrier_request(OFP15_VERSION));
     state = S_TLV_TABLE_MOD_SENT;
@@ -596,7 +584,7 @@ recv_S_TLV_TABLE_REQUESTED(const struct ofp_header *oh, enum ofptype type,
 
     /* Error path. */
     mff_ovn_geneve = 0;
-    mff_ovn_geneve_route_selector = 0;
+    mff_ovn_geneve_gw_member = 0;
     state = S_WAIT_BEFORE_CLEAR;
 }
 
@@ -654,6 +642,7 @@ recv_S_TLV_TABLE_MOD_SENT(const struct ofp_header *oh, enum ofptype type,
     return;
 
 error:
+    mff_ovn_geneve = mff_ovn_geneve_gw_member = 0;
     state = S_WAIT_BEFORE_CLEAR;
 }
 
@@ -805,7 +794,7 @@ ofctrl_get_mf_field_id_ovn_geneve_base(void)
 }
 
 enum mf_field_id
-ofctrl_get_mf_field_id_ovn_geneve_route_selector(void)
+ofctrl_get_mf_field_id_ovn_geneve_gw_member(void)
 {
     if (!rconn_is_connected(swconn)) {
         return 0;
@@ -813,7 +802,7 @@ ofctrl_get_mf_field_id_ovn_geneve_route_selector(void)
     return (state == S_WAIT_BEFORE_CLEAR
             || state == S_CLEAR_FLOWS
             || state == S_UPDATE_FLOWS
-            ? mff_ovn_geneve_route_selector : 0);
+            ? mff_ovn_geneve_gw_member : 0);
 }
 
 /* Runs the OpenFlow state machine against 'br_int', which is local to the

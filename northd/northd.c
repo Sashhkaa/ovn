@@ -235,7 +235,7 @@ BUILD_ASSERT_DECL(ACL_OBS_STAGE_MAX < (1 << 2));
 #define REG_SRC_IPV6 "xxreg1"
 #define REG_DHCP_RELAY_DIP_IPV4 "reg2"
 #define REG_POLICY_CHAIN_ID "reg9[16..31]"
-#define REG_ROUTE_TABLE_ID "route_selector"
+#define REG_ROUTE_TABLE_ID "reg7"
 
 /* Registers used for pasing observability information for switches:
  * domain and point ID. */
@@ -12775,9 +12775,7 @@ build_route_table_lflow(struct ovn_port *op, struct lflow_table *lflows,
     }
 
     DECLARE_INPORT_TAG(op);
-    /* Preserve the route table received over Geneve. */
-    ds_put_format(&match, REG_ROUTE_TABLE_ID " == 0 && " MATCH_INPORT_FMT,
-                  MATCH_INPORT_ARG(op));
+    ds_put_format(&match, MATCH_INPORT_FMT, MATCH_INPORT_ARG(op));
     ds_put_format(&actions, "%s = %d; next;",
                   REG_ROUTE_TABLE_ID, rtb_id);
 
@@ -15924,7 +15922,7 @@ build_ip_routing_pre_flows_for_lrouter(struct ovn_datapath *od,
 {
     ovs_assert(od->nbr);
     ovn_lflow_add(lflows, od, S_ROUTER_IN_IP_ROUTING_PRE, 0, "1",
-                  "next;", lflow_ref);
+                  REG_ROUTE_TABLE_ID" = 0; next;", lflow_ref);
 }
 
 static void
